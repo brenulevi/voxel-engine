@@ -2,6 +2,7 @@
 #include "voxel/render/Camera.h"
 #include "voxel/render/GpuVolume.h"
 #include "voxel/world/VoxelObject.h"
+#include "voxel/world/Terrain.h"
 #include "voxel/core/Log.h"
 #include <glad/gl.h>
 #include <glm/gtc/matrix_transform.hpp>
@@ -55,7 +56,8 @@ VoxelRenderer::VoxelRenderer(const std::string& shaderDir)
       m_blurShader(shaderDir + "/fullscreen.vert", shaderDir + "/ssao_blur.frag"),
       m_compositeShader(shaderDir + "/fullscreen.vert", shaderDir + "/composite.frag"),
       m_clusterShader(Shader::compute(shaderDir + "/light_cluster.comp")),
-      m_glassShader(shaderDir + "/voxel.vert", shaderDir + "/voxel_glass.frag") {
+      m_glassShader(shaderDir + "/voxel.vert", shaderDir + "/voxel_glass.frag"),
+      m_terrainShader(shaderDir + "/terrain_lod.vert", shaderDir + "/terrain_lod.frag") {
     glCreateBuffers(1, &m_cubeVbo);
     glNamedBufferStorage(m_cubeVbo, sizeof(kCubeVerts), kCubeVerts, 0);
     glCreateBuffers(1, &m_cubeEbo);
@@ -69,6 +71,25 @@ VoxelRenderer::VoxelRenderer(const std::string& shaderDir)
     glCreateVertexArrays(1, &m_emptyVao);
     glCreateBuffers(1, &m_lightBuffer);
     glNamedBufferStorage(m_lightBuffer, kMaxLights * sizeof(GpuLight), nullptr, GL_DYNAMIC_STORAGE_BIT);
+    // Shared index buffer for the far terrain tiles: an N^2 vertex grid (with the skirt ring),
+    // two triangles per quad.
+    {
+        const int N = Terrain::kLodGrid, Q = N - 1;
+        std::vector<uint32_t> idx;
+        idx.reserve(size_t(Q) * Q * 6);
+        for (int k = 0; k < Q; ++k)
+            for (int i = 0; i < Q; ++i) {
+                uint32_t a = uint32_t(k * N + i), b = a + 1, c = a + uint32_t(N), d = c + 1;
+                idx.insert(idx.end(), {a, c, b, b, c, d});
+            }
+        glCreateBuffers(1, &m_lodEbo);
+        glNamedBufferStorage(m_lodEbo, GLsizeiptr(idx.size() * sizeof(uint32_t)), idx.data(), 0);
+        m_lodIndexCount = int(idx.size());
+        glCreateTextures(GL_TEXTURE_2D, 1, &m_tileMask);
+        glTextureStorage2D(m_tileMask, 1, GL_R8, kTileMaskSize, kTileMaskSize);
+        glTextureParameteri(m_tileMask, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTextureParameteri(m_tileMask, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    }
     glCreateBuffers(1, &m_clusterCounts);
     glNamedBufferStorage(m_clusterCounts, kClusterCount * sizeof(uint32_t), nullptr, 0);
     glCreateBuffers(1, &m_clusterLights);
@@ -97,6 +118,12 @@ VoxelRenderer::~VoxelRenderer() {
     glDeleteBuffers(1, &m_cubeEbo);
     glDeleteBuffers(1, &m_lightBuffer);
     glDeleteBuffers(1, &m_clusterCounts);
+    glDeleteBuffers(1, &m_lodEbo);
+    glDeleteTextures(1, &m_tileMask);
+    for (auto& [id, g] : m_lodGpu) {
+        glDeleteVertexArrays(1, &g.vao);
+        glDeleteBuffers(1, &g.vbo);
+    }
     glDeleteBuffers(1, &m_clusterLights);
     deleteTargets({&m_shadowFbo, &m_sceneFbo, &m_aoFbo, &m_aoBlurFbo, &m_pointShadowFbo, &m_glassFbo},
                   {&m_shadowDepth, &m_shadowTint, &m_direct, &m_ambient, &m_normal, &m_depth, &m_ao, &m_aoBlur,
@@ -105,7 +132,7 @@ VoxelRenderer::~VoxelRenderer() {
 
 void VoxelRenderer::reloadShaders() {
     for (Shader* s : {&m_shader, &m_shadowShader, &m_skyShader, &m_groundShader, &m_ssaoShader, &m_blurShader,
-                      &m_compositeShader, &m_pointShadowShader, &m_clusterShader, &m_glassShader})
+                      &m_compositeShader, &m_pointShadowShader, &m_clusterShader, &m_glassShader, &m_terrainShader})
         s->reload();
 }
 
@@ -397,6 +424,85 @@ void VoxelRenderer::renderGlass(std::span<const std::unique_ptr<VoxelObject>> ob
     glEnable(GL_DEPTH_TEST);
 }
 
+void VoxelRenderer::syncTerrainLod() {
+    // Drop meshes the terrain no longer has (or that were regenerated), upload new ones.
+    const auto* tiles = m_terrain ? &m_terrain->lodTiles() : nullptr;
+    for (auto it = m_lodGpu.begin(); it != m_lodGpu.end();) {
+        if (tiles) {
+            auto t = tiles->find(it->first);
+            if (t != tiles->end() && t->second.id == it->second.id) { ++it; continue; }
+        }
+        glDeleteVertexArrays(1, &it->second.vao);
+        glDeleteBuffers(1, &it->second.vbo);
+        it = m_lodGpu.erase(it);
+    }
+    if (!tiles) return;
+    for (const auto& [k, tile] : *tiles) {
+        if (m_lodGpu.count(k) || tile.vertices.empty()) continue;
+        LodGpu g;
+        g.id = tile.id;
+        glCreateBuffers(1, &g.vbo);
+        glNamedBufferStorage(g.vbo, GLsizeiptr(tile.vertices.size() * sizeof(Terrain::LodVertex)), tile.vertices.data(), 0);
+        glCreateVertexArrays(1, &g.vao);
+        glVertexArrayVertexBuffer(g.vao, 0, g.vbo, 0, sizeof(Terrain::LodVertex));
+        glVertexArrayElementBuffer(g.vao, m_lodEbo);
+        for (unsigned a = 0; a < 3; ++a) {
+            glEnableVertexArrayAttrib(g.vao, a);
+            glVertexArrayAttribFormat(g.vao, a, 3, GL_FLOAT, GL_FALSE, a * sizeof(glm::vec3));
+            glVertexArrayAttribBinding(g.vao, a, 0);
+        }
+        glm::vec3 lo(1e30f), hi(-1e30f);
+        for (const auto& v : tile.vertices) { lo = glm::min(lo, v.position); hi = glm::max(hi, v.position); }
+        g.center = (lo + hi) * 0.5f;
+        g.radius = glm::length(hi - lo) * 0.5f;
+        m_lodGpu.emplace(k, g);
+    }
+}
+
+void VoxelRenderer::drawTerrainLod(const glm::mat4& viewProj, const VoxelRenderSettings& s, const Camera& camera) {
+    if (!m_terrain || m_lodGpu.empty() || !m_terrainShader.valid()) return;
+
+    // Mask of loaded voxel tiles around the camera; the far mesh discards itself there.
+    const float ts = m_terrain->tileSize();
+    const glm::ivec2 origin = glm::ivec2(glm::floor(glm::vec2(camera.position.x, camera.position.z) / ts)) - kTileMaskSize / 2;
+    std::vector<uint8_t> mask(size_t(kTileMaskSize) * kTileMaskSize, 0);
+    for (glm::ivec2 t : m_terrain->loadedTiles()) {
+        glm::ivec2 m = t - origin;
+        if (m.x >= 0 && m.y >= 0 && m.x < kTileMaskSize && m.y < kTileMaskSize) mask[size_t(m.y) * kTileMaskSize + m.x] = 255;
+    }
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTextureSubImage2D(m_tileMask, 0, 0, 0, kTileMaskSize, kTileMaskSize, GL_RED, GL_UNSIGNED_BYTE, mask.data());
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+
+    // Frustum planes (Gribb-Hartmann) for culling whole tiles.
+    glm::vec4 planes[6];
+    const glm::mat4 m = glm::transpose(viewProj);
+    planes[0] = m[3] + m[0]; planes[1] = m[3] - m[0];
+    planes[2] = m[3] + m[1]; planes[3] = m[3] - m[1];
+    planes[4] = m[3] + m[2]; planes[5] = m[3] - m[2];
+    for (auto& p : planes) p /= glm::length(glm::vec3(p));
+
+    m_terrainShader.bind();
+    setLightingUniforms(m_terrainShader, s, camera);
+    m_terrainShader.set("uViewProj", viewProj);
+    m_terrainShader.set("uTileMask", 15);
+    m_terrainShader.set("uMaskOrigin", origin);
+    m_terrainShader.set("uMaskSize", kTileMaskSize);
+    m_terrainShader.set("uTileSize", ts);
+    glBindTextureUnit(15, m_tileMask);
+    glDisable(GL_CULL_FACE);
+    for (const auto& [k, g] : m_lodGpu) {
+        bool visible = true;
+        for (const auto& p : planes)
+            if (glm::dot(glm::vec3(p), g.center) + p.w < -g.radius) { visible = false; break; }
+        if (!visible) continue;
+        glBindVertexArray(g.vao);
+        glDrawElements(GL_TRIANGLES, m_lodIndexCount, GL_UNSIGNED_INT, nullptr);
+        ++m_stats.terrainLodDrawn;
+    }
+    glEnable(GL_CULL_FACE);
+}
+
 void VoxelRenderer::buildLightClusters(const Camera& camera, float aspect, const VoxelRenderSettings& s) {
     m_clusterView = camera.view();
     const float tanY = std::tan(camera.fovY * 0.5f);
@@ -480,6 +586,7 @@ void VoxelRenderer::setLightingUniforms(Shader& s, const VoxelRenderSettings& st
     s.set("uCameraPos", camera.position);
     s.set("uCameraForward", camera.forward());
     s.set("uFogDensity", st.fogDensity);
+    s.set("uFogFalloff", st.fogHeightFalloff);
     s.set("uExposure", st.exposure);
     s.set("uLightCount", int(m_frameLights.size()));
     s.set("uPointShadows", 9);
@@ -663,7 +770,10 @@ void VoxelRenderer::render(std::span<const std::unique_ptr<VoxelObject>> objects
     glViewport(0, 0, m_width, m_height);
     const float zero[4] = {0, 0, 0, 0};
     for (int i = 0; i < 3; ++i) glClearBufferfv(GL_COLOR, i, zero);
-    glClear(GL_DEPTH_BUFFER_BIT);
+    // Reversed Z (see Camera::projection): clear to 0 (far), nearer surfaces have bigger depth.
+    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+    glClearBufferfv(GL_DEPTH, 0, zero);
+    glDepthFunc(GL_GREATER);
 
     const glm::mat4 proj = camera.projection(aspect), view = camera.view();
     const glm::mat4 viewProj = proj * view;
@@ -693,6 +803,7 @@ void VoxelRenderer::render(std::span<const std::unique_ptr<VoxelObject>> objects
             m_shader.set("uInvModel", glm::inverse(model));
             m_shader.set("uDims", glm::vec3(o->dims()));
             m_shader.set("uVoxelSize", o->voxelSize());
+            m_shader.set("uSmoothNormals", o->smoothNormals ? 1 : 0);
             glBindTextureUnit(0, o->m_gpu->voxelTexture);
             glBindTextureUnit(1, o->m_gpu->paletteTexture);
             glBindTextureUnit(3, o->m_gpu->materialTexture);
@@ -701,6 +812,9 @@ void VoxelRenderer::render(std::span<const std::unique_ptr<VoxelObject>> objects
         }
         glCullFace(GL_BACK);
     }
+
+    syncTerrainLod();
+    drawTerrainLod(viewProj, s, camera);
 
     glBindVertexArray(m_emptyVao);
     glDisable(GL_CULL_FACE);
@@ -711,16 +825,18 @@ void VoxelRenderer::render(std::span<const std::unique_ptr<VoxelObject>> objects
         glDrawArrays(GL_TRIANGLES, 0, 6);
     }
     if (s.drawSky && m_skyShader.valid()) {
-        glDepthFunc(GL_LEQUAL); // at the far plane: only where nothing else was drawn
+        glDepthFunc(GL_GEQUAL); // at the far plane: only where nothing else was drawn
         m_skyShader.bind();
         setLightingUniforms(m_skyShader, s, camera);
         m_skyShader.set("uInvViewProj", glm::inverse(viewProj));
         glDrawArrays(GL_TRIANGLES, 0, 3);
-        glDepthFunc(GL_LESS);
+        glDepthFunc(GL_GREATER);
     }
 
     // --- 2b. Glass over the opaque scene ---------------------------------------
     renderGlass(objects, viewProj, s, camera, alpha);
+    glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE); // back to normal for overlays and shadows
+    glDepthFunc(GL_LESS);
     glBindVertexArray(m_emptyVao);
     glDisable(GL_CULL_FACE);
 

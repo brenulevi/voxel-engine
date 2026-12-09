@@ -20,7 +20,10 @@ glm::mat4 Camera::view() const {
 }
 
 glm::mat4 Camera::projection(float aspect) const {
-    return glm::perspective(fovY, aspect, nearPlane, farPlane);
+    // Reversed Z in the 0..1 range: depth 1 at the near plane, 0 at the far plane. With a float
+    // depth buffer this keeps precision nearly constant with distance, so hills kilometers away
+    // don't flicker against each other. The renderer sets glClipControl to match.
+    return glm::perspectiveRH_ZO(fovY, aspect, farPlane, nearPlane);
 }
 
 bool FlyCameraController::update(Camera& cam, const Input& input, float dt) {

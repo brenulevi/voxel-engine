@@ -176,6 +176,7 @@ int Shader::location(const std::string& name) {
 void Shader::set(const std::string& n, int v) { glProgramUniform1i(m_program, location(n), v); }
 void Shader::set(const std::string& n, float v) { glProgramUniform1f(m_program, location(n), v); }
 void Shader::set(const std::string& n, const glm::vec2& v) { glProgramUniform2fv(m_program, location(n), 1, glm::value_ptr(v)); }
+void Shader::set(const std::string& n, const glm::ivec2& v) { glProgramUniform2i(m_program, location(n), v.x, v.y); }
 void Shader::set(const std::string& n, const glm::vec3& v) { glProgramUniform3fv(m_program, location(n), 1, glm::value_ptr(v)); }
 void Shader::set(const std::string& n, const glm::vec4& v) { glProgramUniform4fv(m_program, location(n), 1, glm::value_ptr(v)); }
 void Shader::set(const std::string& n, const glm::mat3& v) { glProgramUniformMatrix3fv(m_program, location(n), 1, GL_FALSE, glm::value_ptr(v)); }

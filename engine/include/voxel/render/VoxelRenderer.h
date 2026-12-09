@@ -3,11 +3,14 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <unordered_map>
+#include <vector>
 #include <glm/glm.hpp>
 
 namespace voxel {
 
 class VoxelObject;
+class Terrain;
 class Camera;
 
 struct VoxelRenderSettings {
@@ -18,7 +21,10 @@ struct VoxelRenderSettings {
     glm::vec3 horizonColor{0.55f, 0.65f, 0.80f};
     glm::vec3 groundBounceColor{0.16f, 0.14f, 0.12f};
     float exposure = 0.8f;
-    float fogDensity = 0.004f;
+    // Height fog: `fogDensity` per meter at y = 0, thinning by e every 1 / fogHeightFalloff meters
+    // up. The defaults let you see across an 8 km map, and farther from high up.
+    float fogDensity = 0.0004f;
+    float fogHeightFalloff = 0.004f;
 
     // Shadows: cascaded shadow maps from the sun.
     bool shadows = true;
@@ -66,6 +72,7 @@ struct VoxelRenderStats {
     int objectsDrawn = 0;
     int lights = 0;         // point lights used this frame (yours + emissive voxels)
     int shadowedLights = 0;
+    int terrainLodDrawn = 0; // far terrain mesh tiles drawn
     size_t bytesUploaded = 0; // this frame
 };
 
@@ -85,6 +92,10 @@ public:
     // currently bound framebuffer/viewport. alpha interpolates between fixed-step transforms.
     void render(std::span<const std::unique_ptr<VoxelObject>> objects, std::span<const PointLight> lights,
                 const Camera& camera, float aspect, const VoxelRenderSettings& settings, float alpha = 1.0f);
+
+    // Draw this terrain's far mesh too (nullptr = none). The terrain's voxel tiles are ordinary
+    // objects and come in through `objects`. The renderer doesn't own the terrain.
+    void setTerrain(const Terrain* terrain) { m_terrain = terrain; }
 
     const VoxelRenderStats& stats() const { return m_stats; }
     static constexpr int kCascades = 4;
@@ -107,6 +118,8 @@ private:
     void setLightingUniforms(Shader& s, const VoxelRenderSettings& settings, const Camera& camera);
     void renderGlass(std::span<const std::unique_ptr<VoxelObject>> objects, const glm::mat4& viewProj,
                      const VoxelRenderSettings& settings, const Camera& camera, float alpha);
+    void syncTerrainLod();
+    void drawTerrainLod(const glm::mat4& viewProj, const VoxelRenderSettings& settings, const Camera& camera);
     void buildLightClusters(const Camera& camera, float aspect, const VoxelRenderSettings& settings);
 
     Shader m_shader;
@@ -119,6 +132,7 @@ private:
     Shader m_compositeShader;
     Shader m_clusterShader; // compute
     Shader m_glassShader;
+    Shader m_terrainShader;
     unsigned m_cubeVao = 0, m_cubeVbo = 0, m_cubeEbo = 0;
     unsigned m_emptyVao = 0;
     // Shadow cascades: one depth texture array, one layer per cascade.
@@ -143,6 +157,15 @@ private:
     unsigned m_pointShadowFbo = 0, m_pointShadowDepth = 0, m_pointShadowTint = 0;
     int m_pointShadowSize = 0;
     bool m_glassTint = true;
+
+    // Far terrain mesh: one vertex buffer per LOD tile, one shared index buffer.
+    struct LodGpu { unsigned vao = 0, vbo = 0; uint64_t id = 0; glm::vec3 center{0.0f}; float radius = 0.0f; };
+    const Terrain* m_terrain = nullptr;
+    std::unordered_map<uint64_t, LodGpu> m_lodGpu;
+    unsigned m_lodEbo = 0;
+    int m_lodIndexCount = 0;
+    unsigned m_tileMask = 0;
+    static constexpr int kTileMaskSize = 64;
 
     // Scene buffers (direct, ambient, normal, depth) and AO targets.
     unsigned m_sceneFbo = 0, m_direct = 0, m_ambient = 0, m_normal = 0, m_depth = 0;

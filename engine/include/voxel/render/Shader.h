@@ -27,6 +27,7 @@ public:
     void set(const std::string& name, int v);
     void set(const std::string& name, float v);
     void set(const std::string& name, const glm::vec2& v);
+    void set(const std::string& name, const glm::ivec2& v);
     void set(const std::string& name, const glm::vec3& v);
     void set(const std::string& name, const glm::vec4& v);
     void set(const std::string& name, const glm::mat3& v);

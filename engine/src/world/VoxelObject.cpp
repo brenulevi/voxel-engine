@@ -51,6 +51,14 @@ void VoxelObject::set(glm::ivec3 p, uint8_t value) {
     markDirty(p, p + 1);
 }
 
+void VoxelObject::setData(std::vector<uint8_t> voxels) {
+    if (voxels.size() != m_voxels.size()) return;
+    m_voxels = std::move(voxels);
+    m_solidCount = 0;
+    for (uint8_t v : m_voxels) m_solidCount += v != 0;
+    markAllDirty();
+}
+
 void VoxelObject::fillBox(glm::ivec3 min, glm::ivec3 max, uint8_t value) {
     min = glm::max(min, glm::ivec3(0));
     max = glm::min(max, m_dims);

@@ -58,6 +58,9 @@ public:
     void wake(BodyHandle body);
 
     void setGravity(glm::vec3 g);
+    // The built-in flat ground slab (top at y = 0). Turn it off when terrain provides the ground.
+    void setGroundPlane(bool enabled);
+    bool groundPlane() const;
     glm::vec3 gravity() const;
 
     PhysicsStats stats() const;

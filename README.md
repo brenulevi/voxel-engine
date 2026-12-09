@@ -47,6 +47,7 @@ Use `release` instead of `debug` for an optimized build. Debug builds enable Ope
 - Left click sets off a blast where you point (at the crosshair while looking around)
 - F throws a crate, P pauses physics
 - R rebuilds the scene
+- Terrain editing: pick a brush in the panel's "Terrain map" section, then hold left mouse on the ground
 - N toggles night, L places a point light where you point (color, intensity and range in the panel)
 - F1 toggles the debug panel, F5 hot-reloads shaders, Esc quits
 
@@ -163,7 +164,7 @@ scene point.
 ## Materials
 
 Every palette entry has a `Material` (`engine/include/voxel/world/Material.h`): generic, concrete,
-brick, wood, metal, glass, foliage, dirt or light. The material table sets:
+brick, wood, metal, glass, foliage, dirt, light, stone or bedrock (never breaks). The material table sets:
 
 - **Density.** Mass comes from the real volume of each material, since collision boxes never mix materials.
 - **Hardness.** A blast of strength `s` and radius `r` breaks a voxel at distance `d` when
@@ -173,3 +174,60 @@ brick, wood, metal, glass, foliage, dirt or light. The material table sets:
 
 `.vox` files map MagicaVoxel's MATL types: metal to Metal, glass/blend to Glass, emit to Light. Set the
 other materials on the palette after loading with `palette.set(index, color, material)`.
+
+## Terrain maps
+
+Maps are finite heightmaps, authored in the sandbox and saved as `.terrain` files.
+
+- **`TerrainMap`** (`world/TerrainMap.h`) holds a heightmap plus a paint layer (auto, grass, dirt,
+  stone, sand, snow), centered on the world origin. Heights are 16-bit, in 1/32 m steps
+  (-1024..+1024 m), so a sample costs 3 bytes. Pick the spacing per map:
+
+  | Map | Spacing | Samples | Memory | File | Generate (4 cores) |
+  |---|---|---|---|---|---|
+  | 512 m | 0.4 m | 1281² | 5 MB | 1.6 MB | 0.1 s |
+  | 8 x 8 km | 1 m | 8193² | 192 MB | 64 MB | 4 s |
+
+  Up to 16385 samples a side. Generating or loading a big map takes seconds, so do it on a worker
+  thread; both take an optional `std::atomic<float>*` for progress. The sandbox does this.
+- **Noise.** `generate(TerrainNoiseParams)` fills it from layered Perlin noise: broad continental
+  shapes, hills, bumps, ridged mountains, domain warp, and an optional flat area in the middle.
+  The parameters are saved in the file. Fine detail (`detailHeight`) is added between samples when
+  voxels are built, and is never baked.
+- **Brushes.** `applyBrush()` raises, lowers, smooths, flattens (to the height you clicked) or
+  paints, with a soft falloff. Call it every frame while the mouse is held.
+- **Auto materials.** Unpainted ground picks grass, stone on slopes steeper than about 48 degrees,
+  snow above about 45 m, and sand in basins below -3 m. Under the surface it's dirt, then stone,
+  with a bedrock layer at the bottom.
+- **Files.** `save(path)` / `TerrainMap::load(path)`. The binary format is described in
+  `TerrainMap.cpp`: magic `VXTR`, version, size, noise parameters, then delta-coded heights and
+  run-length paint (version 2). Version 1 files (float heights) still load.
+
+**Streaming (`Terrain`).** An 8 km map at 10 cm would be trillions of voxels, so only the
+ground within `nearRadius` (40 m, counting height above the ground) of the camera is voxels:
+- **Voxel tiles.** These are 6.4 m square static `VoxelObject`s that hold the voxels from 3 m below
+  their lowest point up to their highest. They're lit, collide and blow up like everything else.
+  Damage is remembered when a tile streams out and back in. It isn't saved to the map file.
+- **Background work.** Tiles are generated on background threads. Adding one (connectivity and
+  physics shape) costs about 5-7 ms on the main thread in release, and at most 2 are added per frame.
+- **Far mesh.** Beyond the voxel tiles the ground is a height mesh with the same lighting, out to
+  `farRadius` (20 km, so all of an 8 km map). It's a quadtree of tiles with 64 x 64 quads each:
+  51.2 m tiles (0.8 m quads) near the camera, doubling in size each level out (about 3.3 km at
+  level 6), split when the camera is closer than `lodDetail` (2) times a tile's size. Height above
+  the ground counts as distance, so from a plane it's coarser. About 200-300 tiles cover the map.
+  Each tile has a skirt hanging below its edges to hide cracks between levels, and old tiles stay
+  until all their replacements are ready, so there are no holes while you move. The mesh hides
+  itself wherever a voxel tile is loaded.
+- **Editing.** When the map changes, voxel tiles under the edit are removed at once, so the mesh
+  previews the new shape. They're rebuilt once you pause for 0.35 s.
+- **Smooth shading.** Terrain tiles set `VoxelObject::smoothNormals`. It shades with the local
+  slope instead of the cube faces, so the 10 cm steps of a gentle hill don't show up as dark stripes.
+
+**Rendering at distance.** The camera uses reversed-Z depth (depth 1 near, 0 far, with
+`glClipControl(GL_ZERO_TO_ONE)` and a float depth buffer), so hills kilometers away don't flicker
+against each other with a 0.05 m near plane and a 20 km far plane. Shaders that read scene depth
+treat bigger as nearer. Fog is exponential height fog (`fogDensity` at y = 0, `fogHeightFalloff`),
+light enough to see across the map and thinner from high up.
+
+Limits: no undo yet, terrain doesn't cast shadows from the far mesh, and dynamic objects resting
+on ground you are brushing can drop until the tiles are rebuilt.

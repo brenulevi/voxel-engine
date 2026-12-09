@@ -159,6 +159,7 @@ struct PhysicsWorld::Impl {
     std::unique_ptr<JPH::JobSystemThreadPool> jobSystem;
     JPH::PhysicsSystem system;
     JPH::BodyID ground;
+    bool groundEnabled = true;
     PhysicsStats stats;
 
     JPH::BodyInterface& bodies() { return system.GetBodyInterface(); }
@@ -223,9 +224,19 @@ PhysicsWorld::~PhysicsWorld() {
         m->bodies().RemoveBody(id);
         m->bodies().DestroyBody(id);
     }
+    if (!m->groundEnabled) m->bodies().DestroyBody(m->ground);
     m.reset();
     joltRelease();
 }
+
+void PhysicsWorld::setGroundPlane(bool enabled) {
+    if (enabled == m->groundEnabled) return;
+    if (enabled) m->bodies().AddBody(m->ground, JPH::EActivation::DontActivate);
+    else m->bodies().RemoveBody(m->ground);
+    m->groundEnabled = enabled;
+}
+
+bool PhysicsWorld::groundPlane() const { return m->groundEnabled; }
 
 void PhysicsWorld::step(float dt) {
     auto t0 = std::chrono::steady_clock::now();

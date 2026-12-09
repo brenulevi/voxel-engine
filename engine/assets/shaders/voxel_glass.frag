@@ -84,8 +84,8 @@ void main() {
 
     vec3 hitWorld = (uModel * vec4(ro + rd * t, 1.0)).xyz;
     vec4 clip = uViewProj * vec4(hitWorld, 1.0);
-    float depth = (clip.z / clip.w) * 0.5 + 0.5;
-    if (depth >= texelFetch(uSceneDepth, ivec2(gl_FragCoord.xy), 0).r) discard; // behind other geometry
+    float depth = clip.z / clip.w; // reversed Z: bigger is nearer
+    if (depth <= texelFetch(uSceneDepth, ivec2(gl_FragCoord.xy), 0).r) discard; // behind other geometry
 
     vec3 T = vec3(1.0);
     outRefract = vec4(0.0);
@@ -102,8 +102,8 @@ void main() {
             // Distance to the scene straight behind this pixel is a good guess for how far the
             // bent ray travels before it hits something.
             float sceneDepth = texelFetch(uSceneDepth, ivec2(gl_FragCoord.xy), 0).r;
-            vec4 sw = uInvViewProj * vec4(clip.xy / clip.w, sceneDepth * 2.0 - 1.0, 1.0);
-            float dist = sceneDepth >= 1.0 ? 100.0 : length(sw.xyz / sw.w - exitWorld);
+            vec4 sw = uInvViewProj * vec4(clip.xy / clip.w, sceneDepth, 1.0);
+            float dist = sceneDepth <= 0.0 ? 100.0 : length(sw.xyz / sw.w - exitWorld);
             target = exitWorld + normalize(mat3(uModel) * exitDir) * dist;
         }
         vec4 tc = uViewProj * vec4(target, 1.0);

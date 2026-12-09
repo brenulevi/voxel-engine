@@ -37,6 +37,9 @@ public:
     VoxelObject& add(VoxelObject&& object, BodyType type,
                      glm::vec3 linearVelocity = glm::vec3(0.0f), glm::vec3 angularVelocity = glm::vec3(0.0f));
     void clear();
+    // Removes one object (and its body). Returns false if it isn't in the scene (any more).
+    bool remove(const VoxelObject* object);
+    bool contains(const VoxelObject* object) const;
 
     // Physics tick. Call from Application::onFixedUpdate.
     void fixedUpdate(float dt);

@@ -15,7 +15,8 @@ uniform vec3 uHorizonColor;
 uniform vec3 uGroundColor;   // light bounced up from the ground
 uniform vec3 uCameraPos;
 uniform vec3 uCameraForward;
-uniform float uFogDensity;
+uniform float uFogDensity;  // per meter at y = 0
+uniform float uFogFalloff;  // density thins by e every 1 / uFogFalloff meters up
 uniform float uExposure;
 
 int cascadeIndex(vec3 worldPos) {
@@ -79,7 +80,12 @@ vec3 skyColor(vec3 dir) {
 vec3 applyFog(vec3 color, vec3 worldPos) {
     vec3 v = worldPos - uCameraPos;
     float d = length(v);
-    float f = 1.0 - exp(-d * uFogDensity);
+    // Fog density integrated along the view ray through exponential height fog.
+    float b = max(uFogFalloff, 1e-6);
+    float k = b * v.y;
+    float shape = abs(k) > 1e-4 ? (1.0 - exp(-k)) / k : 1.0 - 0.5 * k;
+    float amount = uFogDensity * exp(-b * max(uCameraPos.y, -200.0)) * d * shape;
+    float f = 1.0 - exp(-amount);
     return mix(color, skyColor(v / max(d, 1e-4)), f);
 }
 

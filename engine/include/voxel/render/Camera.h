@@ -15,9 +15,12 @@ public:
     float nearPlane = 0.05f;
     float farPlane = 2000.0f;
 
+
     glm::vec3 forward() const;
     glm::vec3 right() const;
     glm::mat4 view() const;
+    // Reversed-Z, zero-to-one projection: NDC z is 1 at the near plane and 0 at the far plane.
+    // To unproject a screen point, use z = 1 (near) and z = 0 (far).
     glm::mat4 projection(float aspect) const;
 };
 

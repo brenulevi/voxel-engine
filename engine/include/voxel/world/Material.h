@@ -15,13 +15,15 @@ enum class Material : uint8_t {
     Foliage,
     Dirt,
     Light, // emissive
+    Stone,
+    Bedrock, // never breaks (terrain floor)
     Count
 };
 
 struct MaterialInfo {
     const char* name;
     float density;          // kg/m^3
-    float hardness;         // 0..1, blast strength needed to break it (0 = anything, 1 = nothing)
+    float hardness;         // blast strength needed to break it (0 = anything; at or above the blast strength = nothing)
     float blastRadiusScale; // brittle materials break farther out (glass)
     float roughness;        // 0 = mirror, 1 = matte
     float metallic;         // 0..1

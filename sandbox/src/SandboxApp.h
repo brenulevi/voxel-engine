@@ -4,8 +4,14 @@
 #include "voxel/render/Shader.h"
 #include "voxel/render/VoxelRenderer.h"
 #include "voxel/world/Scene.h"
+#include "voxel/world/Terrain.h"
+#include <atomic>
+#include <chrono>
+#include <future>
 #include <glm/glm.hpp>
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 // Test bed for engine features. Not part of the engine or the game.
@@ -30,6 +36,12 @@ private:
     void placeLightAtCursor();
     void setNight(bool night);
     void scatterLights(int count);
+    void createTerrain();
+    void newMap();                        // starts generating m_mapSize on a worker thread
+    void loadMap(const std::string& path); // starts loading on a worker thread
+    void pollMapJob();                    // swaps the finished map in
+    void updateBrush(float dt);
+    void terrainEditorUI();
     std::pair<glm::vec3, glm::vec3> mouseRay() const;
 
     voxel::Camera m_camera;
@@ -43,6 +55,29 @@ private:
     bool m_night = false;
     voxel::VoxelRenderSettings m_dayColors; // colors restored when leaving night mode
     std::unique_ptr<voxel::Scene> m_scene;
+    // Terrain map (authored data, saved to .terrain files) and its streaming into the scene.
+    std::shared_ptr<voxel::TerrainMap> m_map;
+    std::unique_ptr<voxel::Terrain> m_terrain; // null when the flat test ground is used
+    voxel::TerrainSettings m_terrainSettings;
+    voxel::TerrainNoiseParams m_noiseParams;
+    bool m_useTerrain = true;
+    int m_mapSize = 8192;   // meters, for new maps
+    float m_mapCell = 1.0f; // meters between height samples, for new maps
+    // Generating or loading a big map takes seconds, so it runs in the background.
+    std::future<std::optional<voxel::TerrainMap>> m_mapJob;
+    std::atomic<float> m_mapProgress{0.0f};
+    std::string m_mapJobName;
+    std::chrono::steady_clock::time_point m_mapJobStart;
+    char m_mapPath[256] = {};
+    std::string m_mapStatus;
+
+    // Terrain brush (dev tool). Mode 0 = off: left click blasts as usual.
+    int m_brushMode = 0;
+    float m_brushRadius = 6.0f;
+    float m_brushStrength = 3.0f;
+    int m_brushPaint = 1;
+    float m_flattenHeight = 0.0f;
+    std::optional<glm::vec3> m_brushHit;
     voxel::VoxelObject* m_selected = nullptr;
     bool m_paused = false;
 

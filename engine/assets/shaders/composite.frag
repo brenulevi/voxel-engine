@@ -26,14 +26,14 @@ void main() {
     vec4 rf = texture(uGlassRefract, uv);
     if (rf.w > 0.0) {
         vec2 r = clamp(rf.xy, vec2(0.0), vec2(1.0));
-        if (texture(uDepth, r).r > rf.z) suv = r;
+        if (texture(uDepth, r).r < rf.z) suv = r; // reversed Z: smaller is farther
     }
     float ao = uSSAOEnabled != 0 ? texture(uAO, suv).r : 1.0;
     if (uShowAO != 0) { fragColor = vec4(vec3(ao), 1.0); return; }
 
     vec3 color = texture(uDirect, suv).rgb + texture(uAmbient, suv).rgb * ao;
     if (texture(uNormal, suv).a > 0.0) { // geometry, not sky
-        vec4 w = uInvViewProj * vec4(suv * 2.0 - 1.0, texture(uDepth, suv).r * 2.0 - 1.0, 1.0);
+        vec4 w = uInvViewProj * vec4(suv * 2.0 - 1.0, texture(uDepth, suv).r, 1.0);
         color = applyFog(color, w.xyz / w.w);
     }
     color = color * texture(uGlassTransmittance, uv).rgb + texture(uGlassRadiance, uv).rgb;

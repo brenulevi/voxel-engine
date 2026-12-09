@@ -26,6 +26,21 @@ void Scene::removeAt(size_t i) {
     m_objects.erase(m_objects.begin() + std::ptrdiff_t(i));
 }
 
+bool Scene::remove(const VoxelObject* object) {
+    for (size_t i = 0; i < m_objects.size(); ++i)
+        if (m_objects[i].get() == object) {
+            removeAt(i);
+            return true;
+        }
+    return false;
+}
+
+bool Scene::contains(const VoxelObject* object) const {
+    for (const auto& o : m_objects)
+        if (o.get() == object) return true;
+    return false;
+}
+
 void Scene::clear() {
     for (auto& o : m_objects) m_physics.removeBody(o->physicsBody);
     m_objects.clear();

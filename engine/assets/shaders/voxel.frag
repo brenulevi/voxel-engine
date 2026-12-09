@@ -13,6 +13,7 @@ uniform float uVoxelSize;
 uniform int uSelfShadows;
 uniform int uAmbientOcclusion;
 uniform int uShowNormals;
+uniform int uSmoothNormals; // shade with the local surface direction instead of the cube face
 
 // Scene buffers: direct light, ambient light (gets screen-space AO later), world normal.
 layout(location = 0) out vec4 outDirect;
@@ -40,6 +41,31 @@ float voxelAO(ivec3 cell, ivec3 n, vec3 hitLocal) {
     return mix(0.2, 1.0, ao);
 }
 
+// Surface direction from the 3x3x3 neighbourhood: points away from where the solid voxels are.
+// On terrain this is the slope of the ground, so the 10 cm steps of a gentle hill are lit like the
+// hill instead of showing as dark lines. Cells past the grid's sides repeat the edge voxel, so
+// tiles placed side by side shade seamlessly; below the grid counts as solid, above as empty.
+vec3 smoothNormal(ivec3 cell, vec3 faceN) {
+    ivec3 hi = ivec3(uDims) - 1;
+    vec3 g = vec3(0.0);
+    for (int z = -1; z <= 1; ++z)
+        for (int y = -1; y <= 1; ++y)
+            for (int x = -1; x <= 1; ++x) {
+                ivec3 c = cell + ivec3(x, y, z);
+                bool solid;
+                if (c.y < 0) solid = true;
+                else if (c.y > hi.y) solid = false;
+                else {
+                    uint v = voxelAt(ivec3(clamp(c.x, 0, hi.x), c.y, clamp(c.z, 0, hi.z)));
+                    solid = v != 0u && !isGlass(v);
+                }
+                if (solid) g -= vec3(x, y, z);
+            }
+    // Lean a little toward the face, so the result never points into the hit face.
+    g += faceN * 2.0;
+    return dot(g, g) > 1e-4 ? normalize(g) : faceN;
+}
+
 void main() {
     vec3 ro = (uInvModel * vec4(uCameraPos, 1.0)).xyz;
     vec3 rd = safeDir(normalize(vLocalPos - ro));
@@ -56,9 +82,10 @@ void main() {
     vec3 hitLocal = ro + rd * t;
     vec3 hitWorld = (uModel * vec4(hitLocal, 1.0)).xyz;
     vec4 clip = uViewProj * vec4(hitWorld, 1.0);
-    gl_FragDepth = (clip.z / clip.w) * 0.5 + 0.5;
+    gl_FragDepth = clip.z / clip.w; // reversed Z: 1 at the near plane, 0 far away
 
-    vec3 n = normalize(mat3(uModel) * nLocal);
+    vec3 nFace = normalize(mat3(uModel) * nLocal);
+    vec3 n = uSmoothNormals != 0 ? normalize(mat3(uModel) * smoothNormal(cell, nLocal)) : nFace;
     outNormal = vec4(n * 0.5 + 0.5, 1.0);
     if (uShowNormals != 0) {
         outDirect = vec4(n * 0.5 + 0.5, 1.0);
@@ -74,7 +101,7 @@ void main() {
     albedo *= 0.92 + 0.16 * hash(cell); // per-voxel variation, gives the "voxel" look
 
     float ndl = max(dot(n, uSunDir), 0.0);
-    vec3 shadow = ndl > 0.0 ? sunShadow(hitWorld + n * (uVoxelSize * 0.25), n) : vec3(0.0);
+    vec3 shadow = ndl > 0.0 ? sunShadow(hitWorld + nFace * (uVoxelSize * 0.25), nFace) : vec3(0.0);
     if (uSelfShadows != 0 && max(shadow.r, max(shadow.g, shadow.b)) > 0.0) {
         // Exact shadow ray toward the sun within this object (crisper than the shadow map).
         vec3 sunLocal = safeDir(normalize(mat3(uInvModel) * uSunDir));
@@ -87,7 +114,7 @@ void main() {
         }
     }
 
-    float ao = uAmbientOcclusion != 0 ? voxelAO(cell, ivec3(nLocal), hitLocal) : 1.0;
+    float ao = uAmbientOcclusion != 0 && uSmoothNormals == 0 ? voxelAO(cell, ivec3(nLocal), hitLocal) : 1.0;
 
     // Simple physically-inspired shading: Lambert diffuse + normalized Blinn-Phong specular,
     // Schlick fresnel, and a sky reflection for smooth surfaces.

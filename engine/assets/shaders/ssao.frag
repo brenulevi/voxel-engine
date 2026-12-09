@@ -16,7 +16,7 @@ out float outAO;
 
 vec3 viewPos(vec2 uv) {
     float d = texture(uDepth, uv).r;
-    vec4 v = uInvProj * vec4(uv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
+    vec4 v = uInvProj * vec4(uv * 2.0 - 1.0, d, 1.0); // reversed Z, 0..1
     return v.xyz / v.w;
 }
 

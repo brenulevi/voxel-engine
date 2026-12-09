@@ -10,6 +10,9 @@ add_library(voxel_engine STATIC
     src/world/Scene.cpp
     src/world/Material.cpp
     src/world/VoxelConnectivity.cpp
+    src/world/Noise.cpp
+    src/world/TerrainMap.cpp
+    src/world/Terrain.cpp
     src/physics/PhysicsWorld.cpp
     src/io/VoxFile.cpp
     src/debug/ImGuiLayer.cpp)

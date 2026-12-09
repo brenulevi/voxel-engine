@@ -6,6 +6,9 @@
 #include <GLFW/glfw3.h>
 #include <glm/gtc/matrix_transform.hpp>
 #include <imgui.h>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <limits>
 
@@ -117,17 +120,72 @@ void SandboxApp::onInit() {
     m_camera.position = {-6.0f, 5.0f, 14.0f};
     m_camera.yaw = glm::radians(-25.0f);
     m_camera.pitch = glm::radians(-12.0f);
+    m_camera.farPlane = 20000.0f; // see across big terrain maps (depth is reversed Z, so this is cheap)
 
+    // Terrain map, flat around the origin so the test scene stands on level ground.
+    m_noiseParams.flatRadius = 25.0f;
+    std::snprintf(m_mapPath, sizeof(m_mapPath), "%s", assetPath("maps/test.terrain").c_str());
+    buildScene(); // on the flat test ground until the map is ready
+    newMap();
+}
+
+void SandboxApp::newMap() {
+    if (m_mapJob.valid()) return;
+    m_mapProgress = 0.0f;
+    m_mapJobName = "Generating " + std::to_string(m_mapSize) + " m map";
+    m_mapJobStart = std::chrono::steady_clock::now();
+    const glm::vec2 size{float(m_mapSize)};
+    const float cell = m_mapCell;
+    const voxel::TerrainNoiseParams params = m_noiseParams;
+    m_mapJob = std::async(std::launch::async, [this, size, cell, params]() -> std::optional<voxel::TerrainMap> {
+        voxel::TerrainMap map(size, cell);
+        map.generate(params, &m_mapProgress);
+        return map;
+    });
+}
+
+void SandboxApp::loadMap(const std::string& path) {
+    if (m_mapJob.valid()) return;
+    m_mapProgress = 0.0f;
+    m_mapJobName = "Loading " + path;
+    m_mapJobStart = std::chrono::steady_clock::now();
+    m_mapJob = std::async(std::launch::async, [this, path] { return voxel::TerrainMap::load(path, &m_mapProgress); });
+}
+
+void SandboxApp::pollMapJob() {
+    using namespace std::chrono_literals;
+    if (!m_mapJob.valid() || m_mapJob.wait_for(0s) != std::future_status::ready) return;
+    auto result = m_mapJob.get();
+    const int ms = int(std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - m_mapJobStart).count());
+    if (!result) {
+        m_mapStatus = m_mapJobName + " failed (see log)";
+        return;
+    }
+    m_map = std::make_shared<voxel::TerrainMap>(std::move(*result));
+    m_noiseParams = m_map->noise();
+    m_mapStatus = m_mapJobName + ": done in " + std::to_string(ms) + " ms";
+    createTerrain();
     buildScene();
 }
 
+void SandboxApp::createTerrain() {
+    m_terrain.reset();
+    if (m_useTerrain && m_map) m_terrain = std::make_unique<voxel::Terrain>(m_map, m_terrainSettings);
+    m_voxelRenderer->setTerrain(m_terrain.get());
+    m_renderSettings.drawGround = !m_terrain;     // the terrain is the ground now
+    m_scene->physics().setGroundPlane(!m_terrain);
+}
+
 void SandboxApp::onShutdown() {
+    if (m_mapJob.valid()) m_mapJob.wait();
+    m_terrain.reset(); // waits for background generation
     m_scene.reset(); // free GPU volumes and bodies while the context is alive
     m_voxelRenderer.reset();
 }
 
 void SandboxApp::buildScene() {
     m_scene->clear();
+    if (m_terrain) m_terrain->reset(); // its tiles were just removed with everything else
     m_selected = nullptr;
     m_lights.clear();
 
@@ -199,8 +257,8 @@ std::pair<glm::vec3, glm::vec3> SandboxApp::mouseRay() const {
         ndc = {2.0f * m.x / size.x - 1.0f, 1.0f - 2.0f * m.y / size.y};
     }
     glm::mat4 invVP = glm::inverse(m_camera.projection(self.window().aspectRatio()) * m_camera.view());
-    glm::vec4 nearP = invVP * glm::vec4(ndc, -1.0f, 1.0f);
-    glm::vec4 farP = invVP * glm::vec4(ndc, 1.0f, 1.0f);
+    glm::vec4 nearP = invVP * glm::vec4(ndc, 1.0f, 1.0f); // reversed Z: 1 is the near plane
+    glm::vec4 farP = invVP * glm::vec4(ndc, 0.0f, 1.0f);
     glm::vec3 a = glm::vec3(nearP) / nearP.w, b = glm::vec3(farP) / farP.w;
     return {m_camera.position, glm::normalize(b - a)};
 }
@@ -264,6 +322,118 @@ void SandboxApp::setNight(bool night) {
     m_night = night;
 }
 
+// Terrain brush: while a brush is selected, holding the left mouse button edits the map under the cursor.
+void SandboxApp::updateBrush(float dt) {
+    auto& in = input();
+    const bool uiHasMouse = voxel::ImGuiLayer::wantsMouse() && !window().cursorCaptured();
+    auto [origin, dir] = mouseRay();
+    m_brushHit = uiHasMouse ? std::nullopt : m_map->raycast(origin, dir, 1000.0f);
+    if (!m_brushHit) return;
+    if (in.mousePressed(GLFW_MOUSE_BUTTON_LEFT)) m_flattenHeight = m_brushHit->y; // flatten to where you clicked
+    if (!in.mouseDown(GLFW_MOUSE_BUTTON_LEFT)) return;
+    static const voxel::TerrainMap::Brush kBrushes[] = {voxel::TerrainMap::Brush::Raise, voxel::TerrainMap::Brush::Raise,
+                                                        voxel::TerrainMap::Brush::Lower, voxel::TerrainMap::Brush::Smooth,
+                                                        voxel::TerrainMap::Brush::Flatten, voxel::TerrainMap::Brush::Paint};
+    voxel::TerrainMap::BrushStroke stroke;
+    stroke.brush = kBrushes[m_brushMode];
+    stroke.center = {m_brushHit->x, m_brushHit->z};
+    stroke.radius = m_brushRadius;
+    stroke.strength = m_brushStrength;
+    stroke.targetHeight = m_flattenHeight;
+    stroke.paint = voxel::TerrainPaint(m_brushPaint);
+    m_map->applyBrush(stroke, dt);
+}
+
+void SandboxApp::terrainEditorUI() {
+    ImGui::SeparatorText("Terrain map");
+    if (ImGui::Checkbox("Use terrain map", &m_useTerrain)) {
+        createTerrain();
+        buildScene();
+    }
+    if (m_mapJob.valid()) {
+        ImGui::ProgressBar(m_mapProgress.load(), ImVec2(-1, 0), m_mapJobName.c_str());
+    }
+    if (!m_map) return;
+    const glm::vec2 size = m_map->size();
+    ImGui::Text("Map %.0f x %.0f m, %d x %d samples (%.1f m apart)", size.x, size.y, m_map->samples().x,
+                m_map->samples().y, m_map->cellSize());
+    if (m_terrain) {
+        const auto& ts = m_terrain->stats();
+        ImGui::Text("Voxel tiles: %d (+%d generating)   Damaged: %d", ts.loadedTiles, ts.generatingTiles, ts.editedTiles);
+        ImGui::Text("Far tiles: %d (+%d generating, %d drawn)   Map memory: %.0f MB", ts.lodTiles, ts.lodGenerating,
+                    m_voxelRenderer->stats().terrainLodDrawn,
+                    double(voxel::TerrainMap::memoryFor(m_map->size(), m_map->cellSize())) / 1048576.0);
+        ImGui::Text("Last tile added in %.2f ms", ts.lastAddMs);
+    }
+
+    // Files.
+    ImGui::InputText("File", m_mapPath, sizeof(m_mapPath));
+    if (ImGui::Button("Save")) {
+        std::filesystem::create_directories(std::filesystem::path(m_mapPath).parent_path());
+        m_mapStatus = m_map->save(m_mapPath) ? std::string("Saved ") + m_mapPath : "Save failed (see log)";
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Load")) loadMap(m_mapPath);
+    if (!m_mapStatus.empty()) ImGui::TextDisabled("%s", m_mapStatus.c_str());
+
+    // Brush.
+    ImGui::Combo("Brush", &m_brushMode, "Off (click blasts)\0Raise\0Lower\0Smooth\0Flatten\0Paint\0");
+    if (m_brushMode != 0) {
+        ImGui::SliderFloat("Brush radius (m)", &m_brushRadius, 0.5f, 40.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat(m_brushMode <= 2 ? "Brush strength (m/s)" : "Brush strength", &m_brushStrength, 0.1f, 20.0f,
+                           "%.1f", ImGuiSliderFlags_Logarithmic);
+        if (m_brushMode == 5) {
+            const char* names[int(voxel::TerrainPaint::Count)];
+            for (int i = 0; i < int(voxel::TerrainPaint::Count); ++i) names[i] = voxel::terrainPaintName(voxel::TerrainPaint(i));
+            ImGui::Combo("Paint", &m_brushPaint, names, int(voxel::TerrainPaint::Count));
+        }
+        ImGui::TextDisabled("Hold left mouse on the ground. Flatten levels to where you clicked.");
+    }
+
+    // New map from noise.
+    if (ImGui::CollapsingHeader("New map from noise")) {
+        static const int kSizes[] = {256, 512, 1024, 2048, 4096, 8192};
+        int sizeIdx = 0;
+        while (sizeIdx < 5 && kSizes[sizeIdx] < m_mapSize) ++sizeIdx;
+        if (ImGui::Combo("Map size (m)", &sizeIdx, "256\0" "512\0" "1024\0" "2048\0" "4096\0" "8192\0")) {
+            m_mapSize = kSizes[sizeIdx];
+            m_mapCell = m_mapSize <= 512 ? 0.4f : m_mapSize <= 2048 ? 0.5f : 1.0f;
+        }
+        ImGui::SliderFloat("Sample spacing (m)", &m_mapCell, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
+        ImGui::TextDisabled("Memory: %.0f MB", double(voxel::TerrainMap::memoryFor(glm::vec2(float(m_mapSize)), m_mapCell)) / 1048576.0);
+        int seed = int(m_noiseParams.seed);
+        if (ImGui::InputInt("Seed", &seed)) m_noiseParams.seed = uint32_t(seed);
+        auto& n = m_noiseParams;
+        ImGui::SliderFloat("Base height", &n.baseHeight, -20.0f, 40.0f);
+        ImGui::SliderFloat("Continental height", &n.continentalHeight, 0.0f, 60.0f);
+        ImGui::SliderFloat("Continental scale", &n.continentalScale, 100.0f, 3000.0f, "%.0f");
+        ImGui::SliderFloat("Hill height", &n.hillHeight, 0.0f, 60.0f);
+        ImGui::SliderFloat("Hill scale", &n.hillScale, 20.0f, 1000.0f, "%.0f");
+        ImGui::SliderFloat("Bump height", &n.bumpHeight, 0.0f, 10.0f);
+        ImGui::SliderFloat("Bump scale", &n.bumpScale, 5.0f, 200.0f, "%.0f");
+        ImGui::SliderFloat("Mountain height", &n.mountainHeight, 0.0f, 300.0f);
+        ImGui::SliderFloat("Mountain scale", &n.mountainScale, 50.0f, 2000.0f, "%.0f");
+        ImGui::SliderFloat("Mountains start", &n.mountainStart, -1.0f, 1.0f);
+        ImGui::SliderFloat("Mountains full", &n.mountainFull, -1.0f, 1.5f);
+        ImGui::SliderFloat("Warp", &n.warp, 0.0f, 200.0f);
+        ImGui::SliderFloat("Flat radius", &n.flatRadius, 0.0f, 200.0f);
+        ImGui::SliderFloat("Detail height", &n.detailHeight, 0.0f, 2.0f);
+        ImGui::SliderFloat("Detail scale", &n.detailScale, 1.0f, 30.0f);
+        ImGui::BeginDisabled(m_mapJob.valid());
+        if (ImGui::Button("Generate new map (replaces the current one)")) newMap();
+        ImGui::EndDisabled();
+    }
+    if (ImGui::CollapsingHeader("Streaming")) {
+        ImGui::SliderFloat("Voxel radius (m)", &m_terrainSettings.nearRadius, 10.0f, 120.0f, "%.0f");
+        ImGui::SliderFloat("Far radius (m)", &m_terrainSettings.farRadius, 500.0f, 20000.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("Far detail", &m_terrainSettings.lodDetail, 1.0f, 6.0f, "%.1f");
+        if (ImGui::Button("Apply")) {
+            createTerrain();
+            buildScene();
+        }
+    }
+}
+
 void SandboxApp::onFixedUpdate(double dt) {
     if (!m_paused) m_scene->fixedUpdate(static_cast<float>(dt));
 }
@@ -275,7 +445,8 @@ void SandboxApp::onUpdate(double dt) {
     bool looking = !uiHasMouse && m_cameraController.update(m_camera, in, static_cast<float>(dt));
     window().setCursorCaptured(looking);
 
-    if (!uiHasMouse && in.mousePressed(GLFW_MOUSE_BUTTON_LEFT)) explodeAtCursor();
+    if (m_terrain && m_brushMode != 0) updateBrush(static_cast<float>(dt));
+    else if (!uiHasMouse && in.mousePressed(GLFW_MOUSE_BUTTON_LEFT)) explodeAtCursor();
 
     m_hoverMaterial = nullptr;
     if (!uiHasMouse) {
@@ -295,6 +466,9 @@ void SandboxApp::onUpdate(double dt) {
         if (in.keyPressed(GLFW_KEY_L) && !uiHasMouse) placeLightAtCursor();
     }
 
+    pollMapJob();
+    if (m_terrain) m_terrain->update(*m_scene, m_camera.position);
+
     float fps = dt > 0.0 ? static_cast<float>(1.0 / dt) : 0.0f;
     m_fpsSmoothed = m_fpsSmoothed == 0.0f ? fps : m_fpsSmoothed * 0.95f + fps * 0.05f;
 }
@@ -311,6 +485,24 @@ void SandboxApp::onImGui() {
         auto* dl = ImGui::GetBackgroundDrawList();
         ImVec2 c = ImGui::GetMainViewport()->GetCenter();
         dl->AddCircle(c, 3.0f, IM_COL32(255, 255, 255, 200), 12, 1.5f);
+    }
+
+    // Brush outline on the ground.
+    if (m_terrain && m_brushMode != 0 && m_brushHit) {
+        auto* dl = ImGui::GetBackgroundDrawList();
+        const glm::mat4 vp = m_camera.projection(window().aspectRatio()) * m_camera.view();
+        const glm::vec2 size = glm::vec2(window().windowSize());
+        ImVec2 pts[64];
+        int n = 0;
+        for (int i = 0; i < 64; ++i) {
+            float a = float(i) / 64.0f * 6.2831853f;
+            glm::vec2 p = glm::vec2(m_brushHit->x, m_brushHit->z) + glm::vec2(std::cos(a), std::sin(a)) * m_brushRadius;
+            glm::vec4 c = vp * glm::vec4(p.x, m_map->height(p.x, p.y) + 0.05f, p.y, 1.0f);
+            if (c.w <= 0.0f) continue;
+            glm::vec2 ndc = glm::vec2(c) / c.w;
+            pts[n++] = ImVec2((ndc.x * 0.5f + 0.5f) * size.x, (0.5f - ndc.y * 0.5f) * size.y);
+        }
+        if (n > 2) dl->AddPolyline(pts, n, IM_COL32(255, 230, 120, 220), ImDrawFlags_Closed, 2.0f);
     }
 
     if (!m_showDebug) return;
@@ -355,7 +547,8 @@ void SandboxApp::onImGui() {
     while (sizeIdx < 3 && kSizes[sizeIdx] < m_renderSettings.shadowMapSize) ++sizeIdx;
     if (ImGui::Combo("Shadow map (per cascade)", &sizeIdx, "1024\0" "2048\0" "4096\0" "8192\0")) m_renderSettings.shadowMapSize = kSizes[sizeIdx];
     ImGui::SliderFloat("Exposure", &m_renderSettings.exposure, 0.1f, 3.0f);
-    ImGui::SliderFloat("Fog", &m_renderSettings.fogDensity, 0.0f, 0.03f, "%.4f");
+    ImGui::SliderFloat("Fog", &m_renderSettings.fogDensity, 0.0f, 0.01f, "%.5f", ImGuiSliderFlags_Logarithmic);
+    ImGui::SliderFloat("Fog height falloff", &m_renderSettings.fogHeightFalloff, 0.0f, 0.05f, "%.4f", ImGuiSliderFlags_Logarithmic);
     ImGui::ColorEdit3("Sun color", &m_renderSettings.sunColor.x, ImGuiColorEditFlags_HDR | ImGuiColorEditFlags_Float);
     ImGui::ColorEdit3("Sky color", &m_renderSettings.skyColor.x, ImGuiColorEditFlags_Float);
 
@@ -394,6 +587,8 @@ void SandboxApp::onImGui() {
     if (ImGui::Button("Reload shaders (F5)")) reloadShaders();
     ImGui::SameLine();
     ImGui::Checkbox("ImGui demo", &m_showImGuiDemo);
+
+    terrainEditorUI();
 
     ImGui::SeparatorText("Physics");
     const auto ps = m_scene->physics().stats();

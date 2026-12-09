@@ -9,7 +9,7 @@ uniform mat4 uInvProj;
 out float outAO;
 
 float viewZ(vec2 uv) {
-    vec4 v = uInvProj * vec4(uv * 2.0 - 1.0, texture(uDepth, uv).r * 2.0 - 1.0, 1.0);
+    vec4 v = uInvProj * vec4(uv * 2.0 - 1.0, texture(uDepth, uv).r, 1.0);
     return v.z / v.w;
 }
 

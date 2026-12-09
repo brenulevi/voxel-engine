@@ -49,6 +49,8 @@ public:
     // Physics body, managed by Scene. kInvalidBody (0xFFFFFFFF) when it has none.
     uint32_t physicsBody = 0xFFFFFFFFu;
     bool dynamic = false;
+    // Render hint: shade with the local surface direction instead of cube faces (terrain).
+    bool smoothNormals = false;
 
     // --- Grid access -----------------------------------------------------
     glm::ivec3 dims() const { return m_dims; }
@@ -59,6 +61,8 @@ public:
     void set(glm::ivec3 p, uint8_t value);           // ignored when out of bounds
     void fillBox(glm::ivec3 min, glm::ivec3 max, uint8_t value); // max is exclusive
     const std::vector<uint8_t>& data() const { return m_voxels; }
+    // Replaces every voxel at once (size must be dims.x * dims.y * dims.z, x fastest, then y, then z).
+    void setData(std::vector<uint8_t> voxels);
     size_t solidCount() const { return m_solidCount; }
 
     // --- Palette ---------------------------------------------------------
