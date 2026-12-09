@@ -1,0 +1,29 @@
+add_library(voxel_engine STATIC
+    src/core/Application.cpp
+    src/core/Window.cpp
+    src/core/Input.cpp
+    src/render/Shader.cpp
+    src/render/Camera.cpp
+    src/render/GLDebug.cpp
+    src/render/VoxelRenderer.cpp
+    src/world/VoxelObject.cpp
+    src/world/Scene.cpp
+    src/world/Material.cpp
+    src/world/VoxelConnectivity.cpp
+    src/physics/PhysicsWorld.cpp
+    src/io/VoxFile.cpp
+    src/debug/ImGuiLayer.cpp)
+add_library(Voxel::Engine ALIAS voxel_engine)
+
+target_include_directories(voxel_engine PUBLIC include)
+target_link_libraries(voxel_engine PUBLIC glad glfw glm::glm imgui Jolt)
+target_compile_definitions(voxel_engine PUBLIC
+    GLFW_INCLUDE_NONE
+    VOXEL_ENGINE_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
+    $<$<CONFIG:Debug>:VOXEL_DEBUG>)
+
+if(MSVC)
+    target_compile_options(voxel_engine PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(voxel_engine PRIVATE -Wall -Wextra -Wpedantic)
+endif()

@@ -1,0 +1,70 @@
+#pragma once
+#include "voxel/physics/PhysicsWorld.h"
+#include "voxel/world/VoxelObject.h"
+#include <memory>
+#include <optional>
+#include <vector>
+
+namespace voxel {
+
+struct SceneHit {
+    VoxelObject* object;
+    VoxelHit hit;
+};
+
+struct DestructionSettings {
+    int minDebrisVoxels = 8;          // loose islands smaller than this vanish as dust
+    float explosionImpulse = 12.0f;   // N*s per kg at the center, falls off to 15% at 2x radius
+};
+
+struct SceneStats {
+    int lastSplitPieces = 0;
+    int lastDustVoxels = 0;
+    float lastSplitMs = 0.0f;
+};
+
+// Owns the world's voxel objects and keeps them in sync with their physics bodies.
+//
+// Destruction model (Teardown-like): after voxels are removed, each changed object is
+// flood-filled. For static objects, voxels connected to the bottom layer of the grid
+// (the ground) stay put; everything else breaks off. For dynamic objects the largest
+// piece stays and the rest break off. Pieces become new dynamic objects.
+class Scene {
+public:
+    Scene();
+    ~Scene();
+
+    VoxelObject& add(VoxelObject&& object, BodyType type,
+                     glm::vec3 linearVelocity = glm::vec3(0.0f), glm::vec3 angularVelocity = glm::vec3(0.0f));
+    void clear();
+
+    // Physics tick. Call from Application::onFixedUpdate.
+    void fixedUpdate(float dt);
+
+    std::optional<SceneHit> raycast(glm::vec3 origin, glm::vec3 dir, float maxDistance);
+
+    // Breaks voxels in a sphere in every object (respecting material hardness), splits off
+    // loose pieces and pushes nearby dynamic bodies away. Returns the number of voxels removed.
+    int explode(glm::vec3 center, float radius, float strength = 1.0f);
+
+    const std::vector<std::unique_ptr<VoxelObject>>& objects() const { return m_objects; }
+    PhysicsWorld& physics() { return m_physics; }
+    DestructionSettings destruction;
+    const SceneStats& stats() const { return m_stats; }
+
+private:
+    void processChanges();
+    struct Piece {
+        std::unique_ptr<VoxelObject> object;
+        glm::vec3 linearVelocity;
+        glm::vec3 angularVelocity;
+    };
+    void splitIslands(size_t index, std::vector<Piece>& spawned);
+    void removeAt(size_t index);
+
+    PhysicsWorld m_physics;
+    std::vector<std::unique_ptr<VoxelObject>> m_objects;
+    SceneStats m_stats;
+};
+
+} // namespace voxel

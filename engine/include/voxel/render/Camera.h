@@ -1,0 +1,35 @@
+#pragma once
+#include <glm/glm.hpp>
+
+namespace voxel {
+
+class Input;
+
+// Perspective camera. Right-handed, +Y up, looks down -Z at yaw = 0.
+class Camera {
+public:
+    glm::vec3 position{0.0f, 2.0f, 6.0f};
+    float yaw = 0.0f;     // radians, around +Y
+    float pitch = 0.0f;   // radians
+    float fovY = glm::radians(70.0f);
+    float nearPlane = 0.05f;
+    float farPlane = 2000.0f;
+
+    glm::vec3 forward() const;
+    glm::vec3 right() const;
+    glm::mat4 view() const;
+    glm::mat4 projection(float aspect) const;
+};
+
+// Editor-style fly controls: hold right mouse to look, WASD to move,
+// Q/E down/up, Shift faster, scroll wheel changes speed.
+class FlyCameraController {
+public:
+    float speed = 8.0f;
+    float sensitivity = 0.0025f;
+
+    // Returns true while the controller wants the cursor captured.
+    bool update(Camera& camera, const Input& input, float dt);
+};
+
+} // namespace voxel

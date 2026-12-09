@@ -1,0 +1,33 @@
+#pragma once
+#include <cstdint>
+
+namespace voxel {
+
+// What a voxel is made of. Stored per palette entry, so every voxel with the same color index
+// shares a material. Drives mass, blast resistance and how the surface is shaded.
+enum class Material : uint8_t {
+    Generic = 0,
+    Concrete,
+    Brick,
+    Wood,
+    Metal,
+    Glass,
+    Foliage,
+    Dirt,
+    Light, // emissive
+    Count
+};
+
+struct MaterialInfo {
+    const char* name;
+    float density;          // kg/m^3
+    float hardness;         // 0..1, blast strength needed to break it (0 = anything, 1 = nothing)
+    float blastRadiusScale; // brittle materials break farther out (glass)
+    float roughness;        // 0 = mirror, 1 = matte
+    float metallic;         // 0..1
+    float emissive;         // light emitted, in multiples of the albedo
+};
+
+const MaterialInfo& materialInfo(Material m);
+
+} // namespace voxel

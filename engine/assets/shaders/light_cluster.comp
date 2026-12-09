@@ -1,0 +1,31 @@
+#version 460 core
+// Builds the per-cluster light lists. One invocation per cluster; dispatched as (1, 1, 24).
+#define LIGHT_CLUSTER_WRITE
+#include "lights.glsl"
+
+layout(local_size_x = 16, local_size_y = 9, local_size_z = 1) in;
+
+void main() {
+    uvec3 id = gl_GlobalInvocationID;
+    uint cluster = id.x + id.y * kClusterGrid.x + id.z * kClusterGrid.x * kClusterGrid.y;
+
+    // Cluster bounds in view space as (x, y, depth). The last slice runs out to infinity.
+    float near = uClusterDepth.x, far = uClusterDepth.y;
+    float zn = near * pow(far / near, float(id.z) / float(kClusterGrid.z));
+    float zf = id.z + 1u == kClusterGrid.z ? 1e6 : near * pow(far / near, float(id.z + 1u) / float(kClusterGrid.z));
+    vec2 a = (vec2(id.xy) / vec2(kClusterGrid.xy) * 2.0 - 1.0) * uClusterTan;      // x/y per unit depth
+    vec2 b = (vec2(id.xy + 1u) / vec2(kClusterGrid.xy) * 2.0 - 1.0) * uClusterTan;
+    vec3 lo = vec3(min(a * zn, a * zf), zn);
+    vec3 hi = vec3(max(b * zn, b * zf), zf);
+
+    // Lights arrive sorted by importance, so if a cluster overflows it keeps the brightest ones.
+    uint count = 0u;
+    for (int i = 0; i < uLightCount && count < kMaxLightsPerCluster; ++i) {
+        vec3 v = (uClusterView * vec4(uLights[i].posRange.xyz, 1.0)).xyz;
+        vec3 c = vec3(v.xy, -v.z);
+        float r = uLights[i].posRange.w;
+        vec3 d = c - clamp(c, lo, hi);
+        if (dot(d, d) <= r * r) uClusterLights[cluster * kMaxLightsPerCluster + count++] = uint(i);
+    }
+    uClusterCount[cluster] = count;
+}

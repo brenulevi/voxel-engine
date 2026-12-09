@@ -1,0 +1,24 @@
+# Build output
+build/
+out/
+cmake-build-*/
+CMakeUserPresets.json
+CMakeCache.txt
+CMakeFiles/
+
+# Tooling caches
+.cache/
+compile_commands.json
+.clangd
+
+# IDEs / editors
+.vscode/
+.idea/
+.vs/
+*.swp
+*~
+.DS_Store
+
+# Runtime files
+imgui.ini
+*.log

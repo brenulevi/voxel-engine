@@ -1,0 +1,70 @@
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <vector>
+#include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
+
+namespace voxel {
+
+class VoxelObject;
+
+enum class BodyType { Static, Dynamic };
+
+using BodyHandle = uint32_t;
+constexpr BodyHandle kInvalidBody = 0xFFFFFFFFu;
+
+struct PhysicsStats {
+    int bodies = 0;
+    int activeBodies = 0;
+    int lastShapeChunks = 0;     // chunks rebuilt by the most recent shape build/update
+    int lastShapeBoxes = 0;      // boxes in those chunks
+    float lastShapeBuildMs = 0.0f;
+    float lastStepMs = 0.0f;
+};
+
+// Thin wrapper over Jolt Physics. Keeps Jolt types out of the rest of the engine.
+// Voxel bodies use the grid center as their origin, so body position == VoxelObject::position.
+class PhysicsWorld {
+public:
+    PhysicsWorld();
+    ~PhysicsWorld();
+    PhysicsWorld(const PhysicsWorld&) = delete;
+    PhysicsWorld& operator=(const PhysicsWorld&) = delete;
+
+    void step(float dt);
+
+    // Builds the collision shape from the object's voxels: one sub-shape per non-empty chunk,
+    // each a compound of boxes found by greedily merging voxels.
+    // Returns kInvalidBody if the object has no solid voxels.
+    BodyHandle createVoxelBody(const VoxelObject& object, BodyType type,
+                               glm::vec3 linearVelocity = glm::vec3(0.0f),
+                               glm::vec3 angularVelocity = glm::vec3(0.0f));
+    // Rebuilds only the given chunks' sub-shapes after their voxels changed. Keeps the body where it is.
+    void updateVoxelShape(BodyHandle body, const VoxelObject& object, const std::vector<int>& chunks);
+    void removeBody(BodyHandle body);
+
+    void getTransform(BodyHandle body, glm::vec3& position, glm::quat& rotation) const;
+    void setTransform(BodyHandle body, glm::vec3 position, glm::quat rotation);
+    glm::vec3 linearVelocity(BodyHandle body) const;
+    glm::vec3 angularVelocity(BodyHandle body) const;
+    glm::vec3 pointVelocity(BodyHandle body, glm::vec3 worldPoint) const;
+    glm::vec3 centerOfMass(BodyHandle body) const;
+    float mass(BodyHandle body) const; // 0 for static bodies
+    bool isDynamic(BodyHandle body) const;
+
+    void addImpulse(BodyHandle body, glm::vec3 impulse);
+    void addImpulse(BodyHandle body, glm::vec3 impulse, glm::vec3 worldPoint);
+    void wake(BodyHandle body);
+
+    void setGravity(glm::vec3 g);
+    glm::vec3 gravity() const;
+
+    PhysicsStats stats() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m;
+};
+
+} // namespace voxel

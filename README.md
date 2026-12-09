@@ -1,0 +1,175 @@
+# Voxel Engine
+
+A C++20 / OpenGL 4.6 voxel engine aimed at Teardown-style destructible worlds with realistic physics.
+
+## Layout
+
+```
+engine/    Static library (Voxel::Engine). Knows nothing about any game.
+  include/voxel/core     Application, Window, Input, Log
+  include/voxel/render   Shader, Camera, GL debug output, VoxelRenderer (raymarching)
+  include/voxel/world    VoxelObject (voxel grid + palette + transform), Palette, Material, Scene
+  include/voxel/physics  PhysicsWorld (Jolt wrapper, voxel collision shapes)
+  include/voxel/io       MagicaVoxel .vox load/save
+  include/voxel/debug    ImGui layer (base for the in-game dev editor)
+  assets/shaders         Engine shaders (voxel raymarcher, shadows, sky, ground; supports #include)
+  vendor/glad            Generated GL 4.6 core loader
+sandbox/   Test app for engine features. Owns its own assets/.
+game/      (later) The actual game, linking Voxel::Engine the same way.
+cmake/     Dependency setup (GLFW, GLM, Dear ImGui, Jolt Physics via FetchContent).
+```
+
+## Building
+
+Needs CMake 3.24+, a C++20 compiler and a GPU/driver with OpenGL 4.6.
+
+On Linux, GLFW needs the X11 and Wayland headers. On Debian/Ubuntu:
+
+```
+sudo apt install build-essential cmake git libx11-dev libxrandr-dev libxinerama-dev \
+  libxcursor-dev libxi-dev libgl-dev libwayland-dev libxkbcommon-dev wayland-protocols
+```
+
+Then:
+
+```
+cmake --preset debug
+cmake --build --preset debug -j
+./build/debug/sandbox/sandbox
+```
+
+Use `release` instead of `debug` for an optimized build. Debug builds enable OpenGL debug output.
+
+## Sandbox controls
+
+- Hold right mouse: look around
+- WASD move, Q/E down/up, Shift faster, scroll (while looking) changes speed
+- Left click sets off a blast where you point (at the crosshair while looking around)
+- F throws a crate, P pauses physics
+- R rebuilds the scene
+- N toggles night, L places a point light where you point (color, intensity and range in the panel)
+- F1 toggles the debug panel, F5 hot-reloads shaders, Esc quits
+
+## Engine loop
+
+`Application::run()` uses a fixed timestep (60 Hz by default) for `onFixedUpdate`, where physics and
+gameplay go, then calls `onUpdate` once per frame and `onRender(alpha)`, where `alpha` interpolates
+between the last two fixed steps. The red bouncing cube in the sandbox shows this working.
+
+## Voxel objects
+
+Everything in the world is a `VoxelObject`: a dense grid of 8-bit palette indices (0 = empty) with a
+position, rotation and voxel size (10 cm by default). Each object is uploaded to an R8UI 3D texture
+and drawn by rasterizing its bounding box and stepping a ray through the grid in the fragment shader
+(`engine/assets/shaders/voxel.frag`). Edits only re-upload the changed region.
+
+Drop MagicaVoxel `.vox` files in `sandbox/assets/models/` and the sandbox loads them on start.
+Multi-model files keep their scene-graph translations; model rotations aren't supported yet.
+
+## Physics and destruction
+
+`Scene` owns the voxel objects and their Jolt bodies. Each object's collision shape is a compound of
+boxes built by greedily merging its voxels, rebuilt whenever voxels change. Body origin = grid center,
+so `VoxelObject::position` always matches the body.
+
+After a blast, every changed object is flood-filled. For static objects, voxels connected to the
+bottom layer of the grid (resting on the ground) stay; any island not connected breaks off as a new
+dynamic object. Dynamic objects keep their largest piece. Islands under `minDebrisVoxels` vanish as dust.
+Rendering interpolates between fixed steps, so motion is smooth at any frame rate.
+
+### Internal chunks
+
+Each object's grid is split into 16³ chunks internally. They are bookkeeping only: the object is
+still one free rigid body at any position and angle. A blast only re-uploads, re-collides and
+re-labels the chunks it touched:
+
+- Rendering uploads just the dirty chunks to the 3D texture.
+- Collision is a Jolt `MutableCompoundShape` with one sub-shape per non-empty chunk.
+- Connectivity labels components inside each chunk, then stitches them across chunk faces with a
+  union-find, so finding loose pieces doesn't flood-fill the whole object.
+
+A blast on the house costs about 0.6 ms in a release build (about 5 ms in debug).
+
+## Lighting
+
+`VoxelRenderer` draws each frame in four passes:
+
+1. **Cascaded sun shadows.** Four orthographic depth maps (2048² each by default) cover the view out
+   to `shadowDistance` (150 m), with splits weighted toward the camera. Each cascade is fitted to a
+   bounding sphere of its slice of the view and snapped to texels, so edges don't shimmer as you move.
+   Objects are raymarched from the light with parallel rays (`voxel_shadow.frag`), so shadows are
+   exact voxel shapes. Objects outside a cascade are culled from it, and neighboring cascades blend at
+   their edges.
+2. **Scene buffers.** Voxel objects, ground and sky render into offscreen targets: direct light
+   (sun, specular, emission), ambient light (sky/ground hemisphere with per-voxel corner AO), normals
+   and depth.
+3. **SSAO.** Screen-space AO from depth and normals gives contact darkening between separate objects
+   and the ground. It's blurred along depth edges and only darkens the ambient light.
+4. **Composite.** `direct + ambient * AO`, then distance fog and ACES tone mapping, into the window.
+
+All of it can be adjusted from the sandbox's Rendering panel. "Show cascades" and "Show AO" help
+with debugging. Still to come: bounce light.
+
+### Point lights and emissive voxels
+
+Pass your own lights to `render()` as a span of `voxel::PointLight` (position, color, intensity,
+range, castShadows). Voxels with the Light material also become lights on their own: each 16³ chunk
+that holds light voxels adds one light at their centroid, pushed one voxel out of the surface it faces,
+with an intensity that grows with the voxel count. Blow a lamp up and its light goes away, because the
+clusters are rebuilt from the dirty chunks.
+
+Every frame the renderer gathers your lights and the emissive ones, drops those out of reach, keeps the
+1024 most important and uploads them to an SSBO. The top `maxShadowedLights` (4 by default, up to 8)
+get cube shadow maps, which are raymarched from the light like the sun shadows, so they are exact
+voxel shapes too. Falloff is inverse-square, windowed to reach zero at `range`.
+
+**Clustered lighting.** The view frustum is cut into 16 x 9 x 24 clusters, with depth slices that get
+thicker with distance (`lights.glsl`). A compute shader (`light_cluster.comp`) lists the lights that
+reach each cluster once per frame, up to 128 per cluster, and each pixel only loops over its own
+cluster's list. "Clustered" in the panel turns it off for comparison (the image is the same, just
+slower). "Scatter 200 lights" is a quick stress test.
+
+### Light through glass
+
+Shadow maps (sun cascades and point light cubes) are drawn in two passes. The first writes the depth
+of the first *opaque* voxel, so glass doesn't block light. The second draws only objects with glass:
+it is depth-tested against the first and multiplies the color of the light that made it through the
+glass into a tint texture next to the depth map. Lighting multiplies the shadow by that tint, so
+light through a window takes the glass color. The tint follows the hue of the glass color, and is
+weighted by the distance travelled inside the glass, so thick or slanted glass tints more.
+
+### Seeing through glass
+
+The opaque pass marches straight through glass voxels, so walls and rooms behind windows get drawn.
+Then a glass pass (`voxel_glass.frag`) draws only objects with glass. It finds the first glass voxel
+in front of the scene depth and writes two buffers: the light the glass adds (sky reflection with
+Fresnel, sun and lamp highlights, a little haze) and how much of the scene shows through (the glass
+tint along the whole path, times 1 - Fresnel). The composite pass computes
+`scene * transmittance + glassLight`. Light added and transmittance multiplied don't depend on
+order, so overlapping glass objects need no sorting. Glass also no longer darkens neighbours in the
+voxel AO.
+
+**Refraction.** The glass shader bends the view ray where it enters glass (Snell's law, index 1.5),
+follows it voxel by voxel through the glass, and bends it again where it leaves. A ray that hits a
+face too steeply reflects back inside (total internal reflection), up to 4 times. Absorption is
+taken along that real path. The shader then guesses where the bent ray meets the scene (as far
+again as the scene straight behind) and writes that screen position. The composite reads the scene
+there instead, unless something in front of the glass is at that spot. Flat window panes barely
+bend the view, as in reality; thick glass like the sandbox's glass block bends it a lot.
+
+Limits: it's screen space, so it can only show what's on screen. SSAO and fog come from the refracted
+scene point.
+
+## Materials
+
+Every palette entry has a `Material` (`engine/include/voxel/world/Material.h`): generic, concrete,
+brick, wood, metal, glass, foliage, dirt or light. The material table sets:
+
+- **Density.** Mass comes from the real volume of each material, since collision boxes never mix materials.
+- **Hardness.** A blast of strength `s` and radius `r` breaks a voxel at distance `d` when
+  `d <= r * (1 - hardness / s)`. Wood (0.15) clears almost to the full radius, concrete (0.5) to
+  half, and metal (0.85) barely dents. Glass also shatters out to twice the radius.
+- **Shading.** Roughness, metalness (specular color, sky reflections) and emission (light voxels glow).
+
+`.vox` files map MagicaVoxel's MATL types: metal to Metal, glass/blend to Glass, emit to Light. Set the
+other materials on the palette after loading with `palette.set(index, color, material)`.
