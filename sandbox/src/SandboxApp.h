@@ -2,9 +2,12 @@
 #include "voxel/core/Application.h"
 #include "voxel/render/Camera.h"
 #include "voxel/render/CloudRenderer.h"
+#include "voxel/render/LightSprites.h"
 #include "voxel/render/Shader.h"
 #include "voxel/render/VoxelRenderer.h"
 #include "voxel/vehicles/Airplane.h"
+#include "voxel/vehicles/NavLights.h"
+#include "voxel/world/RunwayLights.h"
 #include "voxel/world/Scene.h"
 #include "voxel/world/Terrain.h"
 #include <atomic>
@@ -90,6 +93,16 @@ private:
     voxel::CloudSettings m_cloudSettings;
     voxel::CloudWeather m_weather = voxel::CloudWeather::Fair;
     void cloudsUi();
+    // Lights seen from afar (glowing sprites + bloom): runway lights and the airplane's
+    // navigation lights. Each frame's sprites and point lights are gathered in onRender.
+    std::unique_ptr<voxel::LightSpriteRenderer> m_lightSprites;
+    voxel::LightSpriteSettings m_lightSpriteSettings;
+    voxel::RunwayLights m_runwayLights;
+    voxel::NavLights m_navLights;
+    bool m_runwayLightsOn = true;
+    std::vector<voxel::LightSprite> m_frameSprites;
+    std::vector<voxel::PointLight> m_frameLights; // m_lights + the lamps' near-field light
+    void lightsUi();
     std::vector<voxel::PointLight> m_lights; // placed with L, cleared on rebuild
     voxel::PointLight m_newLight;            // template for the next placed light
     bool m_night = false;
