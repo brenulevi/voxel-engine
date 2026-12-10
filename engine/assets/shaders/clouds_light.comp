@@ -10,6 +10,7 @@ layout(rg16f, binding = 0) uniform writeonly image3D uLight;
 uniform sampler3D uDensity;
 uniform ivec3 uDims;
 uniform vec3 uSunDir; // toward the sun
+uniform int uTiled;   // 1 = the grid repeats in x/z; 0 = nothing outside it
 
 void main() {
     ivec3 cell = ivec3(gl_GlobalInvocationID);
@@ -21,6 +22,7 @@ void main() {
     for (int i = 1; i <= 160 && sun < 40.0; ++i) {
         vec3 p = c + uSunDir * float(i);
         if (p.y < 0.0 || p.y >= float(uDims.y)) break;
+        if (uTiled == 0 && (p.x < 0.0 || p.z < 0.0 || p.x >= float(uDims.x) || p.z >= float(uDims.z))) break;
         sun += texelFetch(uDensity, wrapCell(ivec3(floor(p))), 0).r;
     }
     float up = own;

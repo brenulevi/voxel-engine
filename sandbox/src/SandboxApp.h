@@ -54,6 +54,7 @@ private:
     voxel::VoxelRenderSettings m_renderSettings;
     std::unique_ptr<voxel::CloudRenderer> m_cloudRenderer;
     voxel::CloudSettings m_cloudSettings;
+    voxel::CloudWeather m_weather = voxel::CloudWeather::Fair;
     void cloudsUi();
     std::vector<voxel::PointLight> m_lights; // placed with L, cleared on rebuild
     voxel::PointLight m_newLight;            // template for the next placed light
