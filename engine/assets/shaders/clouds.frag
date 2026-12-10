@@ -100,6 +100,7 @@ void marchLayer(int l, vec3 ro, vec3 rd, vec2 span, inout float T, inout vec3 li
     vec3 tNext;
     int lastAxis = -1;
     bool prevEmpty = true;
+    float faceEntry = -1e30, faceSun = 1.0, faceAmb = 1.0; // the face the ray last came in through
     bool setup = true;
     for (int i = 0; i < 320; ++i) {
         if (setup) { // (re)start the DDA at t
@@ -144,14 +145,19 @@ void marchLayer(int l, vec3 ro, vec3 rd, vec2 span, inout float T, inout vec3 li
             // less extinct and less directional).
             float sunT = exp(-tauSun) * gPhase + 0.6 * exp(-tauSun * 0.25) * mix(1.0, gPhase, 0.3)
                        + 0.25 * exp(-tauSun * 0.12);
-            float face = 1.0, faceUp = 1.0;
             if (uFaceShading != 0 && prevEmpty && lastAxis >= 0) {
                 // The ray came in through a voxel face: light it like a surface so the blocks read.
                 vec3 n = vec3(0.0);
                 n[lastAxis] = -float(stepDir[lastAxis]);
-                face = mix(0.7, 1.2, clamp(dot(n, gSunDir) * 0.5 + 0.5, 0.0, 1.0));
-                faceUp = 0.92 + 0.1 * n.y;
+                faceEntry = t;
+                faceSun = mix(0.7, 1.2, clamp(dot(n, gSunDir) * 0.5 + 0.5, 0.0, 1.0));
+                faceAmb = 0.92 + 0.1 * n.y;
             }
+            // The face look covers the first voxel's depth of path after the entry, whichever
+            // cells that crosses. Tied to one cell, rays grazing a cell's edge would skip it and
+            // every voxel would show a bright outline.
+            float fw = clamp((faceEntry + vs - t) / max(seg, 1e-4), 0.0, 1.0);
+            float face = mix(1.0, faceSun, fw), faceUp = mix(1.0, faceAmb, fw);
             vec3 amb = mix(gAmbBottom, gAmbTop, clamp(gm.y / float(ny), 0.0, 1.0)) * mix(0.35, 1.0, exp(-tauUp * 0.1)) * faceUp;
             vec3 S = uSunColor * sunT * face + amb * uAmbient;
             float segT = exp(-sigma * seg);
