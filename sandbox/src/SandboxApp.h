@@ -4,6 +4,7 @@
 #include "voxel/render/CloudRenderer.h"
 #include "voxel/render/Shader.h"
 #include "voxel/render/VoxelRenderer.h"
+#include "voxel/vehicles/Airplane.h"
 #include "voxel/world/Scene.h"
 #include "voxel/world/Terrain.h"
 #include <atomic>
@@ -48,6 +49,30 @@ private:
 
     voxel::Camera m_camera;
     voxel::FlyCameraController m_cameraController;
+
+    // --- Player airplane ------------------------------------------------------------
+    // The player is the airplane: it is spawned with every scene (on the runway once the terrain
+    // map is ready). V switches to the free fly camera, a debug mode.
+    void spawnAirplane(glm::vec3 position, glm::quat rotation, float speed, float throttle);
+    void spawnOnRunway();
+    void spawnInAir();
+    void updateAirplaneControls(float dt);
+    void updateChaseCamera(float alpha);
+    void setFlyCamera(bool fly);
+    void airplaneHud();
+    float groundHeight(float x, float z) const;
+    std::unique_ptr<voxel::Airplane> m_airplane;
+    voxel::VoxelObject* m_plane = nullptr; // owned by the scene; null when there is none
+    bool m_flyCamera = false;              // debug: free camera instead of the chase camera
+    std::optional<voxel::TerrainMap::Runway> m_runway;
+    glm::quat m_chaseRotation{1.0f, 0.0f, 0.0f, 0.0f};
+    bool m_chaseInit = false;
+    bool m_chaseFollowBank = true;
+    float m_chaseDistance = 14.0f;
+    float m_orbitYaw = 0.0f, m_orbitPitch = 0.0f; // mouse look around the airplane
+    double m_lastOrbitInput = 0.0;
+    double m_frameDt = 1.0 / 60.0;
+    bool m_autopilot = false; // test pilot for unattended runs (PLANE_AUTO=1)
 
 
     std::unique_ptr<voxel::VoxelRenderer> m_voxelRenderer;

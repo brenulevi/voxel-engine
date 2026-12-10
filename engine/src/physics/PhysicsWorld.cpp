@@ -389,6 +389,34 @@ void PhysicsWorld::addImpulse(BodyHandle h, glm::vec3 impulse, glm::vec3 p) {
     m->bodies().AddImpulse(JPH::BodyID(h), toJ(impulse), JPH::RVec3(toJ(p)));
 }
 void PhysicsWorld::wake(BodyHandle h) { m->bodies().ActivateBody(JPH::BodyID(h)); }
+void PhysicsWorld::addForce(BodyHandle h, glm::vec3 f) { m->bodies().AddForce(JPH::BodyID(h), toJ(f)); }
+void PhysicsWorld::addForce(BodyHandle h, glm::vec3 f, glm::vec3 p) {
+    m->bodies().AddForce(JPH::BodyID(h), toJ(f), JPH::RVec3(toJ(p)));
+}
+void PhysicsWorld::addTorque(BodyHandle h, glm::vec3 t) { m->bodies().AddTorque(JPH::BodyID(h), toJ(t)); }
+
+void PhysicsWorld::setMass(BodyHandle h, float mass) {
+    JPH::BodyLockWrite lock(m->system.GetBodyLockInterface(), JPH::BodyID(h));
+    if (!lock.Succeeded() || !lock.GetBody().IsDynamic() || mass <= 0.0f) return;
+    lock.GetBody().GetMotionProperties()->ScaleToMass(mass);
+}
+
+void PhysicsWorld::setDamping(BodyHandle h, float linear, float angular) {
+    JPH::BodyLockWrite lock(m->system.GetBodyLockInterface(), JPH::BodyID(h));
+    if (!lock.Succeeded() || !lock.GetBody().IsDynamic()) return;
+    lock.GetBody().GetMotionProperties()->SetLinearDamping(linear);
+    lock.GetBody().GetMotionProperties()->SetAngularDamping(angular);
+}
+
+void PhysicsWorld::setAllowSleeping(BodyHandle h, bool allow) {
+    JPH::BodyLockWrite lock(m->system.GetBodyLockInterface(), JPH::BodyID(h));
+    if (lock.Succeeded() && lock.GetBody().IsDynamic()) lock.GetBody().SetAllowSleeping(allow);
+}
+
+void PhysicsWorld::setFriction(BodyHandle h, float friction) { m->bodies().SetFriction(JPH::BodyID(h), friction); }
+void PhysicsWorld::setContinuousCollision(BodyHandle h, bool enabled) {
+    m->bodies().SetMotionQuality(JPH::BodyID(h), enabled ? JPH::EMotionQuality::LinearCast : JPH::EMotionQuality::Discrete);
+}
 
 void PhysicsWorld::setGravity(glm::vec3 g) { m->system.SetGravity(toJ(g)); }
 glm::vec3 PhysicsWorld::gravity() const { return toG(m->system.GetGravity()); }

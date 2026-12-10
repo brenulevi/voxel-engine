@@ -15,6 +15,7 @@ add_library(voxel_engine STATIC
     src/world/TerrainMap.cpp
     src/world/Terrain.cpp
     src/physics/PhysicsWorld.cpp
+    src/vehicles/Airplane.cpp
     src/io/VoxFile.cpp
     src/debug/ImGuiLayer.cpp)
 add_library(Voxel::Engine ALIAS voxel_engine)

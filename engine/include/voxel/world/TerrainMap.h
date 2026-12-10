@@ -35,8 +35,9 @@ struct TerrainNoiseParams {
 };
 
 // What the top of the ground is made of. Auto picks from height and slope (grass, stone on
-// cliffs, snow up high, sand in basins); the others are painted by hand.
-enum class TerrainPaint : uint8_t { Auto = 0, Grass, Dirt, Stone, Sand, Snow, Count };
+// cliffs, snow up high, sand in basins); the others are painted by hand. Runway (asphalt) and
+// RunwayMark (its white paint) are laid by TerrainMap::buildRunway and get no detail bumps.
+enum class TerrainPaint : uint8_t { Auto = 0, Grass, Dirt, Stone, Sand, Snow, Runway, RunwayMark, Count };
 const char* terrainPaintName(TerrainPaint p);
 
 // A finite terrain map: a heightmap (one sample every `cellSize` meters) plus a paint layer.
@@ -97,6 +98,15 @@ public:
     };
     // Applies one step of a brush (call every frame while the mouse is held, with that frame's dt).
     void applyBrush(const BrushStroke& stroke, float dt);
+
+    // Flattens and paints an axis-aligned runway: from `start` (world x, z) `length` meters along
+    // +X or +Z (alongX) or the negative axis (length < 0), `width` wide, level at `height`. The
+    // ground blends back to the old heights over `shoulder` meters around it.
+    struct Runway { glm::vec2 start{0.0f}; float length = 800.0f, width = 24.0f, height = 0.0f; bool alongX = true; };
+    void buildRunway(const Runway& r, float shoulder = 40.0f);
+    // A spot for a runway of this length near `around` (world x, z): the axis-aligned strip whose
+    // centerline is flattest, starting `minDistance` away. Height is the strip's mean ground height.
+    Runway findRunwaySite(glm::vec2 around, float length, float width, float minDistance) const;
 
     // Areas changed since the last call, in world x/z (min, max). Consumed by Terrain.
     struct Rect { glm::vec2 min, max; };

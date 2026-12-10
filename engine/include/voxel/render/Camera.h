@@ -1,5 +1,7 @@
 #pragma once
 #include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
+#include <optional>
 
 namespace voxel {
 
@@ -14,10 +16,13 @@ public:
     float fovY = glm::radians(70.0f);
     float nearPlane = 0.05f;
     float farPlane = 2000.0f;
-
+    // Full orientation (looks down its -Z, +Y up), for cameras that roll or loop with a vehicle.
+    // When set it replaces yaw and pitch.
+    std::optional<glm::quat> orientation;
 
     glm::vec3 forward() const;
     glm::vec3 right() const;
+    glm::vec3 up() const;
     glm::mat4 view() const;
     // Reversed-Z, zero-to-one projection: NDC z is 1 at the near plane and 0 at the far plane.
     // To unproject a screen point, use z = 1 (near) and z = 0 (far).

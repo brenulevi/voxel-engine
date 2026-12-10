@@ -89,11 +89,12 @@ void Scene::fixedUpdate(float dt) {
         if (m_objects[i]->position.y < -100.0f) removeAt(i);
 }
 
-std::optional<SceneHit> Scene::raycast(glm::vec3 origin, glm::vec3 dir, float maxDistance) {
+std::optional<SceneHit> Scene::raycast(glm::vec3 origin, glm::vec3 dir, float maxDistance, const VoxelObject* ignore) {
     std::optional<SceneHit> best;
     float bestDist = std::numeric_limits<float>::max();
     for (auto& o : m_objects)
-        if (auto h = o->raycast(origin, dir, maxDistance); h && h->distance < bestDist) {
+        if (o.get() == ignore) continue;
+        else if (auto h = o->raycast(origin, dir, maxDistance); h && h->distance < bestDist) {
             bestDist = h->distance;
             best = SceneHit{o.get(), *h};
         }

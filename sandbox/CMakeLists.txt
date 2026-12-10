@@ -11,3 +11,7 @@ if(MSVC)
 else()
     target_compile_options(sandbox PRIVATE -Wall -Wextra -Wpedantic)
 endif()
+
+# Headless flight-model checks (no window): build/<preset>/sandbox/flighttest [trim|takeoff|stall|roll|damage]
+add_executable(flighttest tools/FlightTest.cpp)
+target_link_libraries(flighttest PRIVATE Voxel::Engine)

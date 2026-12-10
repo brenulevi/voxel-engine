@@ -67,7 +67,7 @@ public:
     static Palette palette();
 
     // Palette indices.
-    enum : uint8_t { Grass = 1, Dirt, Stone, Sand, Snow, Bedrock, GrassDark };
+    enum : uint8_t { Grass = 1, Dirt, Stone, Sand, Snow, Bedrock, GrassDark, Asphalt, Marking };
 
 private:
     uint8_t surfaceKind(float x, float z, float h, float slope) const;

@@ -10,6 +10,7 @@ engine/    Static library (Voxel::Engine). Knows nothing about any game.
   include/voxel/render   Shader, Camera, GL debug output, VoxelRenderer (raymarching)
   include/voxel/world    VoxelObject (voxel grid + palette + transform), Palette, Material, Scene
   include/voxel/physics  PhysicsWorld (Jolt wrapper, voxel collision shapes)
+  include/voxel/vehicles Airplane (flight model on a voxel body) and the trainer airplane model
   include/voxel/io       MagicaVoxel .vox load/save
   include/voxel/debug    ImGui layer (base for the in-game dev editor)
   assets/shaders         Engine shaders (voxel raymarcher, shadows, sky, ground; supports #include)
@@ -42,6 +43,16 @@ Use `release` instead of `debug` for an optimized build. Debug builds enable Ope
 
 ## Sandbox controls
 
+The player is an airplane: it starts on a runway next to the start area (leveled and painted into
+the terrain map when the map is ready), with a chase camera.
+
+- W/S (or Up/Down) pitch, A/D (or Left/Right) roll, Q/E rudder, Shift/Ctrl throttle up/down
+- B or Space brakes, F flaps (up, half, full), mouse looks around the airplane, scroll zooms, C recenters
+- H puts the airplane back on the runway, G spawns it in the air ahead of the camera
+- V switches to the free fly camera (a debug mode; the controls below apply there) and back
+
+Free fly camera:
+
 - Mouse looks around all the time (cursor hidden). Tab frees the cursor to use the panels; then hold right mouse to look. Tab again goes back
 - WASD move, Q/E down/up, Shift faster, scroll (while looking) changes speed
 - Left click sets off a blast where you point (at the crosshair while looking around)
@@ -50,6 +61,37 @@ Use `release` instead of `debug` for an optimized build. Debug builds enable Ope
 - Terrain editing: pick a brush in the panel's "Terrain map" section, then hold left mouse on the ground
 - N toggles night, L places a point light where you point (color, intensity and range in the panel)
 - F1 toggles the debug panel, F5 hot-reloads shaders, Esc quits
+
+## Airplanes
+
+`voxel::Airplane` (engine/include/voxel/vehicles/Airplane.h) flies a dynamic voxel object. Every fixed
+step it applies forces to the Jolt body; Jolt integrates them, and collisions are the voxels' own.
+
+- **Lifting surfaces.** Each wing panel, the stabilizer and the fin is one blade element at its
+  aerodynamic center: angle of attack from the local airflow (including rotation), lift from a
+  finite-wing lift slope, induced drag from the aspect ratio, and past about 15 degrees a blend into
+  flat-plate lift and drag (the stall). Controls shift a surface's angle of attack (ailerons,
+  elevator, rudder, flaps; flaps also raise the stall limit and add drag). Because every force acts
+  at its surface's position, stability comes from the layout: the tail behind the center of mass,
+  wing dihedral, the fin. The tail sees part of the wing's angle taken away (downwash) and the
+  propeller slipstream.
+- **Engine.** Constant power through the propeller (thrust = efficiency x power / speed), capped by
+  static thrust; air density falls with altitude.
+- **Gear.** Raycast wheels (springs and dampers) with tire friction: rolling along, gripping across,
+  brakes on the mains, nose wheel steered by the rudder.
+- **Mass.** The voxels give the mass distribution (engine metal in the nose, light wings); the total
+  is scaled to the airplane's real mass.
+- **Damage.** Each surface and the engine know their voxels. Blasts that remove them take away
+  lift or thrust in proportion, so a plane missing a wing rolls over and falls. Hard impacts blast
+  the airplane and what it hit.
+
+`buildTrainerAirplane()` makes a 1050 kg, 160 hp low-wing trainer (8 m long, 10 m span). It places
+the wing from the voxels' actual center of mass for a 12% static margin and sets the stabilizer
+incidence that trims it hands-off near 50 m/s. It takes off at about 28 m/s after a ~200 m roll,
+climbs about 1000 ft/min and cruises near 55 m/s.
+
+`build/<preset>/sandbox/flighttest [trim|takeoff|stall|roll|damage]` runs the flight model without a
+window and prints the flight, for tuning.
 
 ## Engine loop
 

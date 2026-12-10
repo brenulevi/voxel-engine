@@ -23,6 +23,8 @@ Palette TerrainGenerator::palette() {
     p.set(Sand,      {196, 180, 130, 255}, Material::Dirt);
     p.set(Snow,      {236, 239, 243, 255}, Material::Dirt);
     p.set(Bedrock,   {42, 40, 38, 255},    Material::Bedrock);
+    p.set(Asphalt,   {58, 60, 62, 255},    Material::Stone);
+    p.set(Marking,   {226, 226, 220, 255}, Material::Stone);
     return p;
 }
 
@@ -33,6 +35,8 @@ uint8_t TerrainGenerator::surfaceKind(float x, float z, float h, float slope) co
         case TerrainPaint::Stone: return Stone;
         case TerrainPaint::Sand: return Sand;
         case TerrainPaint::Snow: return Snow;
+        case TerrainPaint::Runway: return Asphalt;
+        case TerrainPaint::RunwayMark: return Marking;
         default: break; // Auto
     }
     if (slope > 1.1f) return Stone;                 // cliffs
@@ -80,7 +84,7 @@ VoxelObject TerrainGenerator::generateTile(glm::ivec2 tile) const {
             const float h = H(i, k);
             const float slope = std::max(std::abs(H(i + 1, k) - H(i - 1, k)), std::abs(H(i, k + 1) - H(i, k - 1))) / (2.0f * vs);
             const uint8_t surf = surfaceKind(colX(i), colZ(k), h, slope);
-            const uint8_t under = (surf == Sand) ? Sand : (surf == Stone || surf == Snow) ? Stone : Dirt;
+            const uint8_t under = (surf == Sand) ? Sand : (surf == Stone || surf == Snow || surf >= Asphalt) ? Stone : Dirt;
             const int rows = top[size_t(k) * T + i] - base;
             for (int y = 0; y < rows; ++y) {
                 const int depth = rows - 1 - y; // 0 = surface voxel
@@ -157,7 +161,7 @@ VoxelObject TerrainGenerator::generateLod(int level, glm::ivec2 coord, const std
             const float h = H(i, j);
             const float slope = std::max(std::abs(H(i + 1, j) - H(i - 1, j)), std::abs(H(i, j + 1) - H(i, j - 1))) / (2.0f * s);
             const uint8_t surf = surfaceKind(colX(i), colZ(j), h, slope);
-            const uint8_t under = (surf == Sand) ? Sand : (surf == Stone || surf == Snow) ? Stone : Dirt;
+            const uint8_t under = (surf == Sand) ? Sand : (surf == Stone || surf == Snow || surf >= Asphalt) ? Stone : Dirt;
             const int rows = top[size_t(j) * F + i] - base;
             for (int y = 0; y < rows; ++y) {
                 const int depth = rows - 1 - y;

@@ -5,6 +5,7 @@
 #include <glad/gl.h>
 #include <GLFW/glfw3.h>
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
 #include <imgui.h>
 #include <algorithm>
 #include <chrono>
@@ -168,6 +169,11 @@ void SandboxApp::pollMapJob() {
     m_map = std::make_shared<voxel::TerrainMap>(std::move(*result));
     m_noiseParams = m_map->noise();
     m_mapStatus = m_mapJobName + ": done in " + std::to_string(ms) + " ms";
+    // An airfield near the start area: the flattest axis-aligned strip around, leveled and painted.
+    m_runway = m_map->findRunwaySite({0.0f, 0.0f}, 900.0f, 24.0f, 70.0f);
+    m_map->buildRunway(*m_runway);
+    voxel::log::info("Runway at (", m_runway->start.x, ", ", m_runway->start.y, "), ", m_runway->length, " m along ",
+                     m_runway->alongX ? "X" : "Z", ", height ", m_runway->height);
     createTerrain();
     buildScene();
 }
@@ -229,6 +235,138 @@ void SandboxApp::buildScene() {
     m_scene->add(std::move(block), voxel::BodyType::Dynamic);
 
     loadVoxModels();
+
+    // The player: the airplane, on the runway when there is one, else on the flat test ground.
+    m_plane = nullptr;
+    m_airplane.reset();
+    if (m_terrain && m_runway) spawnOnRunway();
+    else spawnAirplane({0.0f, 1.62f, 40.0f}, glm::angleAxis(glm::radians(90.0f), glm::vec3(0, 1, 0)), 0.0f, 0.0f);
+}
+
+float SandboxApp::groundHeight(float x, float z) const {
+    return m_terrain && m_map ? m_map->height(x, z) : 0.0f;
+}
+
+void SandboxApp::spawnAirplane(glm::vec3 position, glm::quat rotation, float speed, float throttle) {
+    if (m_plane && m_scene->contains(m_plane)) m_scene->remove(m_plane);
+    voxel::AirplaneModel model = voxel::buildTrainerAirplane();
+    model.object.position = position;
+    model.object.rotation = rotation;
+    m_airplane = std::make_unique<voxel::Airplane>(model.spec);
+    m_plane = &m_scene->add(std::move(model.object), voxel::BodyType::Dynamic, rotation * glm::vec3(0, 0, -speed));
+    m_airplane->attach(*m_scene, *m_plane);
+    m_airplane->controls.throttle = throttle;
+    voxel::log::info("Airplane spawned at (", position.x, ", ", position.y, ", ", position.z, ")");
+    m_chaseInit = false;
+    m_orbitYaw = m_orbitPitch = 0.0f;
+    if (!m_flyCamera && !m_profileCam) updateChaseCamera(1.0f); // so the terrain streams in around it right away
+}
+
+void SandboxApp::spawnOnRunway() {
+    if (!m_runway) return;
+    const auto& r = *m_runway;
+    const float sign = r.length < 0.0f ? -1.0f : 1.0f;
+    const glm::vec2 dir = r.alongX ? glm::vec2(sign, 0.0f) : glm::vec2(0.0f, sign);
+    const glm::vec2 at = r.start + dir * 40.0f;
+    // Grid center is 1.5 m above the tires; 10 cm more for the suspension to settle into.
+    spawnAirplane({at.x, r.height + 1.62f, at.y}, glm::quatLookAt(glm::vec3(dir.x, 0.0f, dir.y), glm::vec3(0, 1, 0)), 0.0f, 0.0f);
+}
+
+void SandboxApp::spawnInAir() {
+    // Level, ahead of the camera, at cruise speed and at least 150 m above the ground.
+    glm::vec3 f = m_camera.forward();
+    f.y = 0.0f;
+    f = glm::length(f) > 1e-3f ? glm::normalize(f) : glm::vec3(0, 0, -1);
+    glm::vec3 p = m_camera.position + f * 30.0f;
+    p.y = std::max(p.y, groundHeight(p.x, p.z) + 150.0f);
+    spawnAirplane(p, glm::quatLookAt(f, glm::vec3(0, 1, 0)), 50.0f, 0.7f);
+}
+
+void SandboxApp::setFlyCamera(bool fly) {
+    if (fly == m_flyCamera) return;
+    m_flyCamera = fly;
+    if (fly) {
+        const glm::vec3 f = m_camera.forward();
+        m_camera.yaw = std::atan2(-f.x, -f.z);
+        m_camera.pitch = std::asin(std::clamp(f.y, -0.99f, 0.99f));
+        m_camera.orientation.reset();
+    } else {
+        m_chaseInit = false;
+    }
+}
+
+void SandboxApp::updateAirplaneControls(float dt) {
+    if (!m_airplane || !m_plane) return;
+    auto& c = m_airplane->controls;
+    auto& in = input();
+    const bool keys = !m_flyCamera && !voxel::ImGuiLayer::wantsKeyboard();
+    auto key = [&](int a, int b = -1) { return keys && (in.keyDown(a) || (b >= 0 && in.keyDown(b))) ? 1.0f : 0.0f; };
+    c.pitch = key(GLFW_KEY_S, GLFW_KEY_DOWN) - key(GLFW_KEY_W, GLFW_KEY_UP);
+    c.roll = key(GLFW_KEY_D, GLFW_KEY_RIGHT) - key(GLFW_KEY_A, GLFW_KEY_LEFT);
+    c.yaw = key(GLFW_KEY_E) - key(GLFW_KEY_Q);
+    c.throttle = std::clamp(c.throttle + (key(GLFW_KEY_LEFT_SHIFT, GLFW_KEY_RIGHT_SHIFT) - key(GLFW_KEY_LEFT_CONTROL, GLFW_KEY_RIGHT_CONTROL)) * 0.6f * dt, 0.0f, 1.0f);
+    c.brakes = key(GLFW_KEY_B, GLFW_KEY_SPACE) > 0.0f;
+    if (keys && in.keyPressed(GLFW_KEY_F)) c.flaps = c.flaps < 0.25f ? 0.5f : c.flaps < 0.75f ? 1.0f : 0.0f;
+
+    if (m_autopilot) {
+        // Test pilot (PLANE_AUTO=1): full power, rotate at 28 m/s, climb at 8 degrees to 150 m above
+        // the ground, then hold altitude in a gentle right turn.
+        const auto& t = m_airplane->telemetry();
+        c.throttle = 1.0f;
+        c.flaps = 0.0f;
+        const bool climbing = t.heightAboveGround < 150.0f;
+        float targetPitch = t.wheelsOnGround > 0 && t.airspeed < 28.0f ? 0.0f : climbing ? glm::radians(8.0f) : 0.0f;
+        if (!climbing) targetPitch = std::clamp(-t.verticalSpeed * 0.02f, -0.15f, 0.15f) + glm::radians(2.0f);
+        c.pitch = std::clamp((targetPitch - t.pitch) * 4.0f, -1.0f, 1.0f);
+        const float targetBank = climbing ? 0.0f : glm::radians(20.0f);
+        c.roll = std::clamp((targetBank - t.bank) * 2.0f, -1.0f, 1.0f);
+        c.yaw = 0.0f;
+    }
+}
+
+void SandboxApp::updateChaseCamera(float alpha) {
+    if (!m_plane) return;
+    const glm::vec3 p = glm::mix(m_plane->prevPosition, m_plane->position, alpha);
+    const glm::quat q = glm::normalize(glm::slerp(m_plane->prevRotation, m_plane->rotation, alpha));
+    glm::quat target = q;
+    if (!m_chaseFollowBank) {
+        const glm::vec3 f = q * glm::vec3(0, 0, -1);
+        if (std::abs(f.y) < 0.98f) target = glm::quatLookAt(f, glm::vec3(0, 1, 0));
+    }
+    target = target * glm::angleAxis(m_orbitYaw, glm::vec3(0, 1, 0)) *
+             glm::angleAxis(m_orbitPitch - glm::radians(10.0f), glm::vec3(1, 0, 0));
+    const float k = 1.0f - std::exp(-float(m_frameDt) * 6.0f);
+    m_chaseRotation = m_chaseInit ? glm::normalize(glm::slerp(m_chaseRotation, target, k)) : target;
+    m_chaseInit = true;
+    const glm::vec3 focus = p + (m_chaseFollowBank ? q * glm::vec3(0, 1.2f, 0) : glm::vec3(0, 1.2f, 0));
+    glm::vec3 cam = focus + m_chaseRotation * glm::vec3(0, 0, m_chaseDistance);
+    cam.y = std::max(cam.y, groundHeight(cam.x, cam.z) + 0.8f);
+    m_camera.position = cam;
+    m_camera.orientation = m_chaseRotation;
+}
+
+void SandboxApp::airplaneHud() {
+    if (!m_airplane || !m_plane) return;
+    const auto& t = m_airplane->telemetry();
+    const auto& c = m_airplane->surfaces();
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y - 12.0f), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+    ImGui::SetNextWindowBgAlpha(0.45f);
+    ImGui::Begin("##hud", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
+                                       ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
+    ImGui::Text("SPD %3.0f kt  (%3.0f m/s)    ALT %5.0f ft  AGL %5.0f ft    VS %+5.0f ft/min    HDG %03.0f",
+                t.airspeed * 1.944f, t.airspeed, t.altitude * 3.281f, t.heightAboveGround * 3.281f, t.verticalSpeed * 196.85f,
+                glm::degrees(t.heading));
+    ImGui::Text("THR %3.0f%%   FLAPS %s   AoA %+5.1f   G %+4.1f   PITCH %+5.1f   BANK %+6.1f   %s%s",
+                c.throttle * 100.0f, c.flaps < 0.25f ? "UP  " : c.flaps < 0.75f ? "HALF" : "FULL", glm::degrees(t.angleOfAttack),
+                t.gLoad, glm::degrees(t.pitch), glm::degrees(t.bank), t.wheelsOnGround ? "ON GROUND " : "",
+                c.brakes ? "BRAKES" : "");
+    if (t.engineHealth < 0.999f || t.wingHealth < 0.999f)
+        ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "DAMAGE  engine %3.0f%%  wings %3.0f%%", t.engineHealth * 100.0f,
+                           t.wingHealth * 100.0f);
+    if (t.stalled) ImGui::TextColored(ImVec4(1.0f, 0.25f, 0.2f, 1.0f), "STALL");
+    if (m_autopilot) ImGui::TextDisabled("test autopilot");
+    ImGui::End();
 }
 
 void SandboxApp::loadVoxModels() {
@@ -455,6 +593,9 @@ void SandboxApp::terrainEditorUI() {
 void SandboxApp::onFixedUpdate(double dt) {
     if (m_paused) return;
     const auto t0 = std::chrono::steady_clock::now();
+    if (m_plane && !m_scene->contains(m_plane)) m_plane = nullptr; // fell out of the world or was removed
+    if (m_plane && m_airplane)
+        m_airplane->fixedUpdate(*m_scene, *m_plane, static_cast<float>(dt), [this](float x, float z) { return groundHeight(x, z); });
     m_scene->fixedUpdate(static_cast<float>(dt));
     m_physicsThisFrameMs += std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ++m_physicsStepsThisFrame;
@@ -563,6 +704,8 @@ void SandboxApp::readProfileEnv() {
     if (const char* v = env("PROFILE_SCREENSHOT")) m_screenshotPath = v;
     if (const char* v = env("PROFILE_SCREENSHOT_T")) m_screenshotTime = std::atof(v);
     if (const char* v = env("PROFILE_SCREENSHOT_AB")) m_screenshotAB = std::atoi(v);
+    if (const char* v = env("PLANE_AUTO")) m_autopilot = std::atoi(v) != 0; // test pilot flies the airplane
+    if (const char* v = env("PLANE_FLY_CAM")) m_flyCamera = std::atoi(v) != 0;
     if (any) {
         m_renderSettings.gpuTimers = true;
         voxel::log::info("Profiling: shadows ", m_renderSettings.shadows, ", ssao ", m_renderSettings.ssao,
@@ -607,6 +750,7 @@ void SandboxApp::applyProfileCamera() {
     m_camera.position = p;
     m_camera.yaw = glm::radians(cam->yawDeg);
     m_camera.pitch = glm::radians(cam->pitchDeg);
+    m_camera.orientation.reset(); // yaw and pitch, not the chase camera's orientation
 }
 
 void SandboxApp::setProfileFeature(int feature, bool on) {
@@ -801,16 +945,40 @@ void SandboxApp::onUpdate(double dt) {
     m_frameRow.physicsSteps = m_physicsSteps;
     m_cloudRenderer->update(float(dt), m_cloudSettings);
 
+    m_frameDt = dt;
+    if (m_plane && !m_scene->contains(m_plane)) m_plane = nullptr;
+    const bool flying = m_plane && !m_flyCamera; // the airplane has the controls
+
     // Mouse look is always on; Tab frees the cursor for the panels (then hold RMB to look).
     if (!voxel::ImGuiLayer::wantsKeyboard() && in.keyPressed(GLFW_KEY_TAB)) m_freeCursor = !m_freeCursor;
+    if (!voxel::ImGuiLayer::wantsKeyboard() && in.keyPressed(GLFW_KEY_V)) setFlyCamera(!m_flyCamera || !m_plane);
     m_cameraController.holdToLook = m_freeCursor;
     const bool uiHasMouse = voxel::ImGuiLayer::wantsMouse() && !window().cursorCaptured();
-    bool looking = !uiHasMouse && m_cameraController.update(m_camera, in, static_cast<float>(dt));
+    bool looking = false;
+    if (flying) {
+        // Mouse looks around the airplane; it drifts back behind it when the mouse rests.
+        looking = !uiHasMouse && (!m_freeCursor || in.mouseDown(GLFW_MOUSE_BUTTON_RIGHT));
+        const glm::vec2 md = looking ? in.mouseDelta() : glm::vec2(0.0f);
+        if (glm::dot(md, md) > 0.0f) {
+            m_orbitYaw -= md.x * 0.003f;
+            m_orbitPitch = std::clamp(m_orbitPitch - md.y * 0.003f, glm::radians(-80.0f), glm::radians(80.0f));
+            m_lastOrbitInput = glfwGetTime();
+        } else if (glfwGetTime() - m_lastOrbitInput > 1.5) {
+            const float k = std::exp(-float(dt) * 2.0f);
+            m_orbitYaw *= k;
+            m_orbitPitch *= k;
+        }
+        if (looking && in.scrollDelta() != 0.0f) m_chaseDistance = std::clamp(m_chaseDistance * std::pow(0.9f, in.scrollDelta()), 6.0f, 80.0f);
+        if (!voxel::ImGuiLayer::wantsKeyboard() && in.keyPressed(GLFW_KEY_C)) m_orbitYaw = m_orbitPitch = 0.0f;
+    } else {
+        looking = !uiHasMouse && m_cameraController.update(m_camera, in, static_cast<float>(dt));
+    }
     window().setCursorCaptured(looking);
+    updateAirplaneControls(static_cast<float>(dt));
     applyProfileCamera();
 
     if (m_terrain && m_brushMode != 0) updateBrush(static_cast<float>(dt));
-    else if (!uiHasMouse && in.mousePressed(GLFW_MOUSE_BUTTON_LEFT)) explodeAtCursor();
+    else if (!flying && !uiHasMouse && in.mousePressed(GLFW_MOUSE_BUTTON_LEFT)) explodeAtCursor();
 
     m_hoverMaterial = nullptr;
     if (!uiHasMouse) {
@@ -824,7 +992,12 @@ void SandboxApp::onUpdate(double dt) {
         if (in.keyPressed(GLFW_KEY_F1)) m_showDebug = !m_showDebug;
         if (in.keyPressed(GLFW_KEY_F5)) reloadShaders();
         if (in.keyPressed(GLFW_KEY_R)) buildScene();
-        if (in.keyPressed(GLFW_KEY_F)) throwCrate();
+        if (in.keyPressed(GLFW_KEY_F) && !flying) throwCrate();
+        if (in.keyPressed(GLFW_KEY_G)) spawnInAir();
+        if (in.keyPressed(GLFW_KEY_H)) {
+            if (m_runway && m_terrain) spawnOnRunway();
+            else buildScene();
+        }
         if (in.keyPressed(GLFW_KEY_P)) m_paused = !m_paused;
         if (in.keyPressed(GLFW_KEY_N)) setNight(!m_night);
         if (in.keyPressed(GLFW_KEY_L) && !uiHasMouse) placeLightAtCursor();
@@ -850,6 +1023,7 @@ void SandboxApp::onRender(double alpha) {
     // The renderer clears and draws sky, ground, shadows and voxel objects.
     const auto t0 = std::chrono::steady_clock::now();
     if (m_abStage > 0 && m_screenshotAB != 2) setProfileFeature(m_screenshotAB, m_abStage <= 3); // PROFILE_SCREENSHOT_AB
+    if (m_plane && !m_flyCamera && !m_profileCam) updateChaseCamera(m_paused ? 1.0f : static_cast<float>(alpha));
     m_cloudRenderer->prepare(m_renderSettings, m_cloudSettings); // cloud shadows, before the scene is lit
     m_voxelRenderer->render(m_scene->objects(), m_lights, m_camera, window().aspectRatio(), m_renderSettings,
                             m_paused ? 1.0f : static_cast<float>(alpha));
@@ -927,6 +1101,7 @@ void SandboxApp::onImGui() {
         if (n > 2) dl->AddPolyline(pts, n, IM_COL32(255, 230, 120, 220), ImDrawFlags_Closed, 2.0f);
     }
 
+    airplaneHud();
     if (!m_showDebug) return;
 
     ImGui::SetNextWindowPos({10, 10}, ImGuiCond_FirstUseEver);
@@ -938,6 +1113,30 @@ void SandboxApp::onImGui() {
     bool vsync = window().vsync();
     if (ImGui::Checkbox("VSync", &vsync)) window().setVSync(vsync);
     profilerUI();
+
+    ImGui::SeparatorText("Airplane");
+    if (m_plane && m_airplane) {
+        ImGui::Text("Mass %.0f kg   Thrust %.0f N   Lift %.0f N   Air %.3f kg/m3", m_scene->physics().mass(m_plane->physicsBody),
+                    m_airplane->telemetry().thrust, m_airplane->telemetry().lift, m_airplane->telemetry().airDensity);
+    } else {
+        ImGui::TextUnformatted("No airplane (G spawns one in the air, H on the runway)");
+    }
+    if (ImGui::Button("Spawn on runway (H)")) {
+        if (m_runway && m_terrain) spawnOnRunway();
+        else buildScene();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Spawn in the air (G)")) spawnInAir();
+    bool fly = m_flyCamera;
+    if (ImGui::Checkbox("Free fly camera (V, debug)", &fly)) setFlyCamera(fly);
+    ImGui::SameLine();
+    ImGui::Checkbox("Camera banks with it", &m_chaseFollowBank);
+    ImGui::SliderFloat("Chase distance", &m_chaseDistance, 6.0f, 80.0f, "%.0f m");
+    if (m_airplane) {
+        ImGui::Checkbox("Crash damage", &m_airplane->crashDamage);
+        ImGui::SameLine();
+        ImGui::Checkbox("Test autopilot", &m_autopilot);
+    }
 
     ImGui::SeparatorText("Camera");
     ImGui::Text("Pos: %.1f %.1f %.1f", m_camera.position.x, m_camera.position.y, m_camera.position.z);
@@ -1086,7 +1285,10 @@ void SandboxApp::onImGui() {
     }
 
     ImGui::SeparatorText("Controls");
-    ImGui::TextUnformatted("Mouse: look  |  WASD: move  |  Q/E: down/up\n"
+    ImGui::TextUnformatted("Airplane: W/S pitch  |  A/D roll  |  Q/E rudder  |  Shift/Ctrl throttle\n"
+                           "B or Space: brakes  |  F: flaps  |  Mouse: look around  |  C: recenter\n"
+                           "G: spawn in the air  |  H: back to the runway  |  V: free fly camera (debug)\n"
+                           "Fly camera: Mouse: look  |  WASD: move  |  Q/E: down/up\n"
                            "Tab: free the cursor for the panels (then hold RMB to look)\n"
                            "Shift: fast  |  Scroll (while looking): speed\n"
                            "LMB: blast (crosshair while looking)  |  F: throw crate\n"

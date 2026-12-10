@@ -52,7 +52,8 @@ public:
     // Physics tick. Call from Application::onFixedUpdate.
     void fixedUpdate(float dt);
 
-    std::optional<SceneHit> raycast(glm::vec3 origin, glm::vec3 dir, float maxDistance);
+    // ignore: an object to skip (e.g. the vehicle casting the ray).
+    std::optional<SceneHit> raycast(glm::vec3 origin, glm::vec3 dir, float maxDistance, const VoxelObject* ignore = nullptr);
 
     // Breaks voxels in a sphere in every object (respecting material hardness), splits off
     // loose pieces and pushes nearby dynamic bodies away. Returns the number of voxels removed.

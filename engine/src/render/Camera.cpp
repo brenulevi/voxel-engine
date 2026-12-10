@@ -8,14 +8,19 @@
 namespace voxel {
 
 glm::vec3 Camera::forward() const {
+    if (orientation) return glm::normalize(*orientation * glm::vec3(0, 0, -1));
     return glm::normalize(glm::vec3(-std::sin(yaw) * std::cos(pitch), std::sin(pitch), -std::cos(yaw) * std::cos(pitch)));
 }
 
 glm::vec3 Camera::right() const {
+    if (orientation) return glm::normalize(*orientation * glm::vec3(1, 0, 0));
     return glm::normalize(glm::cross(forward(), glm::vec3(0, 1, 0)));
 }
 
+glm::vec3 Camera::up() const { return glm::normalize(glm::cross(right(), forward())); }
+
 glm::mat4 Camera::view() const {
+    if (orientation) return glm::lookAt(position, position + forward(), up());
     return glm::lookAt(position, position + forward(), glm::vec3(0, 1, 0));
 }
 

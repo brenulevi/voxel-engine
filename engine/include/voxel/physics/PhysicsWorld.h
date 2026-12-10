@@ -67,6 +67,19 @@ public:
     void addImpulse(BodyHandle body, glm::vec3 impulse);
     void addImpulse(BodyHandle body, glm::vec3 impulse, glm::vec3 worldPoint);
     void wake(BodyHandle body);
+    // Forces act for the next step only: call before every step(). They wake the body.
+    void addForce(BodyHandle body, glm::vec3 force);
+    void addForce(BodyHandle body, glm::vec3 force, glm::vec3 worldPoint);
+    void addTorque(BodyHandle body, glm::vec3 torque);
+    // Scales mass and inertia together (keeps the shape's mass distribution), e.g. for a vehicle
+    // whose voxels are only its outside. Shape changes recompute mass from the voxels again.
+    void setMass(BodyHandle body, float mass);
+    void setDamping(BodyHandle body, float linear, float angular); // Jolt defaults: 0.05, 0.05
+    void setAllowSleeping(BodyHandle body, bool allow);
+    void setFriction(BodyHandle body, float friction);
+    // Continuous collision (on by default so small fast debris doesn't tunnel). Big bodies made of
+    // many boxes, like vehicles, are much cheaper to step without it.
+    void setContinuousCollision(BodyHandle body, bool enabled);
 
     void setGravity(glm::vec3 g);
     // The built-in flat ground slab (top at y = 0). Turn it off when terrain provides the ground.

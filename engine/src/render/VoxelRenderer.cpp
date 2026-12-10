@@ -1073,7 +1073,7 @@ void VoxelRenderer::renderShadows(std::span<VoxelObject* const> objects, const C
     }
 
     const float tanY = std::tan(camera.fovY * 0.5f), tanX = tanY * aspect;
-    const glm::vec3 fwd = camera.forward(), right = camera.right(), camUp = glm::cross(right, fwd);
+    const glm::vec3 fwd = camera.forward(), right = camera.right(), camUp = camera.up();
 
     glBindFramebuffer(GL_FRAMEBUFFER, m_shadowFbo);
     glViewport(0, 0, m_shadowSize, m_shadowSize);

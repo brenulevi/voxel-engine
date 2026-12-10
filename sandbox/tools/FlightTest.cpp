@@ -1,0 +1,120 @@
+// Headless flight-model checks: no window, just the Scene, Jolt and the airplane.
+//   flighttest            all scenarios
+//   flighttest <name>     one of: trim, takeoff, stall, roll, damage
+#include "voxel/vehicles/Airplane.h"
+#include "voxel/world/Scene.h"
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <glm/gtc/quaternion.hpp>
+
+using namespace voxel;
+
+namespace {
+
+struct Sim {
+    Scene scene;
+    VoxelObject* plane = nullptr;
+    std::unique_ptr<Airplane> airplane;
+    float t = 0.0f;
+    double stepMs = 0.0;
+    int steps = 0;
+
+    Sim(glm::vec3 pos, float speed, float throttle) {
+        AirplaneModel m = buildTrainerAirplane();
+        airplane = std::make_unique<Airplane>(m.spec);
+        m.object.position = pos;
+        const glm::vec3 fwd = m.object.rotation * glm::vec3(0, 0, -1);
+        plane = &scene.add(std::move(m.object), BodyType::Dynamic, fwd * speed);
+        airplane->attach(scene, *plane);
+        const auto ps = scene.physics().stats();
+        std::printf("shape: %d chunks, %d boxes, built in %.2f ms\n", ps.lastShapeChunks, ps.lastShapeBoxes, ps.lastShapeBuildMs);
+        airplane->controls.throttle = throttle;
+    }
+    void run(float seconds, const std::function<void(Sim&)>& pilot, float logEvery = 2.0f) {
+        const float dt = 1.0f / 60.0f;
+        float nextLog = t;
+        for (float end = t + seconds; t < end; t += dt) {
+            if (pilot) pilot(*this);
+            airplane->fixedUpdate(scene, *plane, dt, [](float, float) { return 0.0f; });
+            scene.fixedUpdate(dt);
+            stepMs += scene.physics().stats().lastStepMs;
+            ++steps;
+            if (t >= nextLog) {
+                log();
+                nextLog += logEvery;
+            }
+        }
+    }
+    void log() const {
+        const auto& tm = airplane->telemetry();
+        std::printf("[step %.2f ms] ", steps ? stepMs / steps : 0.0);
+        const_cast<Sim*>(this)->stepMs = 0.0;
+        const_cast<Sim*>(this)->steps = 0;
+        std::printf("t=%5.1f spd=%5.1f alt=%7.1f vs=%6.1f aoa=%5.1f pitch=%6.1f bank=%6.1f hdg=%5.1f thr=%4.0f g=%4.2f "
+                    "wheels=%d%s\n",
+                    t, tm.airspeed, tm.altitude, tm.verticalSpeed, glm::degrees(tm.angleOfAttack), glm::degrees(tm.pitch),
+                    glm::degrees(tm.bank), glm::degrees(tm.heading), tm.thrust, tm.gLoad, tm.wheelsOnGround,
+                    tm.stalled ? " STALL" : "");
+    }
+};
+
+void trim() {
+    std::puts("== trim: 50 m/s, 300 m, hands off, 70% throttle ==");
+    Sim s({0, 300, 0}, 50.0f, 0.7f);
+    s.run(60.0f, nullptr, 4.0f);
+}
+
+void takeoff() {
+    std::puts("== takeoff: full throttle from rest, rotate at 28 m/s ==");
+    Sim s({0, 1.62f, 0}, 0.0f, 0.0f);
+    s.run(1.0f, nullptr, 0.5f); // settle on the gear
+    bool rotated = false;
+    s.run(40.0f, [&](Sim& x) {
+        x.airplane->controls.throttle = 1.0f;
+        const float spd = x.airplane->telemetry().airspeed;
+        if (spd > 28.0f) rotated = true;
+        x.airplane->controls.pitch = rotated ? (x.airplane->telemetry().pitch < glm::radians(8.0f) ? 0.5f : 0.0f) : 0.0f;
+    }, 1.0f);
+}
+
+void stall() {
+    std::puts("== stall: idle, hold full back stick ==");
+    Sim s({0, 800, 0}, 45.0f, 0.0f);
+    s.run(25.0f, [](Sim& x) { x.airplane->controls.pitch = 1.0f; }, 1.0f);
+    std::puts("-- release, add power (recovery) --");
+    s.run(15.0f, [](Sim& x) { x.airplane->controls.pitch = 0.0f; x.airplane->controls.throttle = 1.0f; }, 1.0f);
+}
+
+void roll() {
+    std::puts("== roll: full right aileron 0.6 s, then hold 30 deg bank turn ==");
+    Sim s({0, 500, 0}, 50.0f, 0.75f);
+    s.run(0.6f, [](Sim& x) { x.airplane->controls.roll = 1.0f; }, 0.2f);
+    s.run(30.0f, [](Sim& x) {
+        const auto& tm = x.airplane->telemetry();
+        x.airplane->controls.roll = glm::clamp((glm::radians(30.0f) - tm.bank) * 2.0f, -1.0f, 1.0f);
+        x.airplane->controls.pitch = glm::clamp(-tm.verticalSpeed * 0.1f, -1.0f, 1.0f);
+    }, 2.0f);
+}
+
+void damage() {
+    std::puts("== damage: blast the left outer wing off in level flight ==");
+    Sim s({0, 600, 0}, 50.0f, 0.7f);
+    s.run(2.0f, nullptr, 1.0f);
+    const glm::vec3 tip = s.plane->position + s.plane->rotation * glm::vec3(-4.0f, -0.7f, -0.5f);
+    std::printf("removed %d voxels\n", s.scene.explode(tip, 1.5f, 1.0f));
+    s.run(10.0f, nullptr, 1.0f);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const char* only = argc > 1 ? argv[1] : nullptr;
+    auto want = [&](const char* n) { return !only || std::strcmp(only, n) == 0; };
+    if (want("trim")) trim();
+    if (want("takeoff")) takeoff();
+    if (want("stall")) stall();
+    if (want("roll")) roll();
+    if (want("damage")) damage();
+}
