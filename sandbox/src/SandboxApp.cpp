@@ -182,6 +182,7 @@ void SandboxApp::createTerrain() {
 void SandboxApp::onShutdown() {
     if (m_mapJob.valid()) m_mapJob.wait();
     m_terrain.reset(); // waits for background generation
+    m_frameLog.reset();
     m_scene.reset(); // free GPU volumes and bodies while the context is alive
     m_voxelRenderer.reset();
 }
@@ -433,6 +434,14 @@ void SandboxApp::terrainEditorUI() {
         int colIdx = m_terrainSettings.farTileColumns <= 32 ? 0 : m_terrainSettings.farTileColumns <= 64 ? 1 : m_terrainSettings.farTileColumns <= 128 ? 2 : 3;
         if (ImGui::Combo("Far tile columns", &colIdx, "32\0" "64\0" "128\0" "256\0")) m_terrainSettings.farTileColumns = 32 << colIdx;
         ImGui::Checkbox("Smooth shading (not cubic)", &m_terrainSettings.smoothShading);
+        // Live (no Apply needed): how new tiles are prepared and added.
+        bool live = false;
+        live |= ImGui::Checkbox("Prepare tiles in background", &m_terrainSettings.prepareInBackground);
+        live |= ImGui::SliderFloat("Tile add budget (ms/frame, 0 = 2 tiles)", &m_terrainSettings.addBudgetMs, 0.0f, 8.0f, "%.1f");
+        live |= ImGui::SliderFloat("Prefetch ahead (s of velocity)", &m_terrainSettings.prefetchSeconds, 0.0f, 4.0f, "%.1f");
+        ImGui::SliderFloat("Upload budget (ms/frame, 0 = all)", &m_renderSettings.uploadBudgetMs, 0.0f, 8.0f, "%.1f");
+        if (live && m_terrain)
+            m_terrain->setStreaming(m_terrainSettings.prepareInBackground, m_terrainSettings.addBudgetMs, m_terrainSettings.prefetchSeconds);
         if (ImGui::Button("Apply")) {
             createTerrain();
             buildScene();
@@ -506,6 +515,41 @@ void SandboxApp::readProfileEnv() {
     if (const char* v = env("PROFILE_COARSE_DIV")) { m_renderSettings.coarseDepthDiv = std::atoi(v); any = true; }
     if (const char* v = env("PROFILE_COARSE_TOGGLE")) { m_profileCoarseToggle = std::atof(v); any = true; }
     if (const char* v = env("PROFILE_COUNT")) { m_renderSettings.countFragments = std::atoi(v) != 0; any = true; }
+    // Features of setProfileFeature, set once at startup.
+    const std::pair<const char*, int> kFeatureVars[] = {{"PROFILE_STREAM", 5}, {"PROFILE_COARSE_SHADOWS", 6},
+                                                        {"PROFILE_SSAO_HALF", 7}, {"PROFILE_SSAO_TEMPORAL", 8},
+                                                        {"PROFILE_VOXEL_AO", 9}};
+    for (const auto& [name, feature] : kFeatureVars)
+        if (const char* v = env(name)) { setProfileFeature(feature, std::atoi(v) != 0); any = true; }
+    if (const char* v = env("PROFILE_TOGGLE")) {
+        // "feature:seconds,feature:seconds"
+        const std::string s = v;
+        for (size_t at = 0; at < s.size();) {
+            size_t end = s.find(',', at);
+            if (end == std::string::npos) end = s.size();
+            int feature = 0;
+            double period = 0.0;
+            const std::string item = s.substr(at, end - at);
+            char* rest = nullptr;
+            feature = int(std::strtol(item.c_str(), &rest, 10));
+            if (rest && *rest == ':') period = std::strtod(rest + 1, nullptr);
+            if (period > 0.0)
+                m_profileToggles.push_back({feature, period});
+            at = end + 1;
+        }
+        any = true;
+    }
+    if (const char* v = env("PROFILE_FRAMES")) {
+        m_frameLog = std::make_unique<std::ofstream>(v);
+        if (*m_frameLog)
+            *m_frameLog << ("t,frame_ms,physics_ms,steps,terrain_ms,render_ms,imgui_ms,swap_ms,features,"
+                                     "tiles_added,tiles_removed,add_ms,add_conn_ms,add_body_ms,remove_ms,lod_ms,ready,"
+                                     "generating,worker_gen_ms,worker_prep_ms,uploads_new,uploads_edited,uploads_deferred,"
+                                     "uploads_prepared,upload_ms,occ_ms,bytes,cascades_redrawn,gpu_total,gpu_shadow,gpu_c0,"
+                                     "gpu_c1,gpu_c2,gpu_c3,gpu_main,gpu_ssao,gpu_composite,gpu_valid,lod_select,lod_swap,lod_launch,"
+                                     "gpu_release,gpu_delete,deleted\n") << std::flush;
+        any = true;
+    }
     if (const char* v = env("PROFILE_SCREENSHOT")) m_screenshotPath = v;
     if (const char* v = env("PROFILE_SCREENSHOT_T")) m_screenshotTime = std::atof(v);
     if (const char* v = env("PROFILE_SCREENSHOT_AB")) m_screenshotAB = std::atoi(v);
@@ -544,6 +588,8 @@ void SandboxApp::applyProfileCamera() {
     if (m_profileSkipToggle > 0.0 && m_abStage == 0) m_renderSettings.skipEmpty = int(elapsed / m_profileSkipToggle) % 2 == 0;
     if (m_profileTerrainCullToggle > 0.0 && m_abStage == 0) setProfileFeature(3, int(elapsed / m_profileTerrainCullToggle) % 2 == 0);
     if (m_profileCoarseToggle > 0.0 && m_abStage == 0) setProfileFeature(4, int(elapsed / m_profileCoarseToggle) % 2 == 0);
+    if (m_abStage == 0)
+        for (const auto& [feature, period] : m_profileToggles) setProfileFeature(feature, int(elapsed / period) % 2 == 0);
     if (!cam) return;
     glm::vec3 p = cam->position;
     if (m_profileWalk) p += glm::vec3(m_profileWalk->x, 0.0f, m_profileWalk->y) * float(elapsed); // PROFILE_WALK
@@ -557,6 +603,46 @@ void SandboxApp::setProfileFeature(int feature, bool on) {
     if (feature == 1) m_renderSettings.skipEmpty = on;
     if (feature == 3) m_renderSettings.cullHiddenFarTerrain = m_renderSettings.terrainEarlyTest = on;
     if (feature == 4) m_renderSettings.coarseDepth = on;
+    if (feature == 5) {
+        // On: tile work in the background, 2 ms add and upload budgets, prefetch. Off: as before (2
+        // tiles a frame with connectivity and shape on the main thread, every upload at once).
+        m_terrainSettings.prepareInBackground = on;
+        m_terrainSettings.addBudgetMs = on ? 2.0f : 0.0f;
+        m_terrainSettings.prefetchSeconds = on ? 1.5f : 0.0f;
+        m_renderSettings.uploadBudgetMs = on ? 2.0f : 0.0f;
+        if (m_terrain) m_terrain->setStreaming(on, m_terrainSettings.addBudgetMs, m_terrainSettings.prefetchSeconds);
+    }
+    if (feature == 6) m_renderSettings.coarseTerrainShadows = on;
+    if (feature == 7) m_renderSettings.ssaoHalfRes = on;
+    if (feature == 8) m_renderSettings.ssaoTemporal = on;
+    if (feature == 9) m_renderSettings.ambientOcclusion = on;
+    if (feature == 10) m_renderSettings.shadowFarRedrawFrames = on ? 8 : 0;
+}
+
+unsigned SandboxApp::profileFeatureBits() const {
+    const auto& r = m_renderSettings;
+    return (m_terrainSettings.prepareInBackground ? 1u : 0u) | (r.coarseTerrainShadows ? 2u : 0u) | (r.ssaoHalfRes ? 4u : 0u) |
+           (r.ssaoTemporal ? 8u : 0u) | (r.ambientOcclusion ? 16u : 0u) | (r.ssao ? 32u : 0u) | (r.shadowCache ? 64u : 0u) |
+           (r.shadowFarRedrawFrames > 0 ? 128u : 0u);
+}
+
+void SandboxApp::writeFrameRow(double frameMs) {
+    const FrameRow& f = m_frameRow;
+    if (!m_frameLog || !f.valid) return;
+    const auto& t = f.terrain;
+    const auto& s = f.render;
+    char line[768];
+    std::snprintf(line, sizeof(line),
+                 "%.4f,%.3f,%.3f,%d,%.3f,%.3f,%.3f,%.3f,%u,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%.2f,%.2f,%d,%d,%d,%d,%.3f,%.3f,%zu,"
+                 "%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d\n",
+                 f.t, frameMs, f.physicsMs, f.physicsSteps, f.terrainMs, f.renderMs, imguiMs(), swapMs(), f.features,
+                 t.tilesAdded, t.tilesRemoved, t.addMs, t.addConnectivityMs, t.addBodyMs, t.removeMs, t.lodMs, t.readyTiles,
+                 t.generatingTiles, t.workerGenMs, t.workerPrepareMs, s.uploadsNew, s.uploadsEdited, s.uploadsDeferred,
+                 s.uploadsPrepared, s.uploadMs, s.occupancyMs, s.bytesUploaded, s.shadowCascadesRedrawn, s.gpuTotalMs,
+                 s.gpuShadowMs, s.gpuShadowCascadeMs[0], s.gpuShadowCascadeMs[1], s.gpuShadowCascadeMs[2],
+                 s.gpuShadowCascadeMs[3], s.gpuMainMs, s.gpuSsaoMs, s.gpuCompositeMs, s.gpuValid ? 1 : 0,
+                 t.lodSelectMs, t.lodSwapMs, t.lodLaunchMs, t.gpuReleaseMs, s.deleteMs, s.volumesDeleted);
+    *m_frameLog << line;
 }
 
 void SandboxApp::profileFrame(double dt) {
@@ -664,6 +750,7 @@ void SandboxApp::profilerUI() {
     ImGui::Checkbox("Early Z", &m_renderSettings.earlyZ);
     ImGui::SameLine();
     ImGui::Checkbox("Cache sun shadows", &m_renderSettings.shadowCache);
+    ImGui::SliderInt("Far cascade redraw interval (frames)", &m_renderSettings.shadowFarRedrawFrames, 0, 30);
     ImGui::SameLine();
     ImGui::Checkbox("Skip empty space", &m_renderSettings.skipEmpty);
     ImGui::Checkbox("Cull far terrain under near", &m_renderSettings.cullHiddenFarTerrain);
@@ -697,6 +784,11 @@ void SandboxApp::onUpdate(double dt) {
     m_physicsSteps = m_physicsStepsThisFrame;
     m_physicsThisFrameMs = 0.0f;
     m_physicsStepsThisFrame = 0;
+    writeFrameRow(dt * 1000.0); // the frame that just ended (PROFILE_FRAMES)
+    m_frameRow = {};
+    m_frameRow.t = m_profileStart > 0.0 ? glfwGetTime() - m_profileStart : 0.0;
+    m_frameRow.physicsMs = m_cpuPhysicsMs;
+    m_frameRow.physicsSteps = m_physicsSteps;
 
     // Mouse look is always on; Tab frees the cursor for the panels (then hold RMB to look).
     if (!voxel::ImGuiLayer::wantsKeyboard() && in.keyPressed(GLFW_KEY_TAB)) m_freeCursor = !m_freeCursor;
@@ -735,6 +827,8 @@ void SandboxApp::onUpdate(double dt) {
         m_terrain->update(*m_scene, m_camera.position);
     }
     m_cpuTerrainMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    m_frameRow.terrainMs = m_cpuTerrainMs;
+    if (m_terrain) m_frameRow.terrain = m_terrain->stats();
 
     float fps = dt > 0.0 ? static_cast<float>(1.0 / dt) : 0.0f;
     m_fpsSmoothed = m_fpsSmoothed == 0.0f ? fps : m_fpsSmoothed * 0.95f + fps * 0.05f;
@@ -748,6 +842,10 @@ void SandboxApp::onRender(double alpha) {
     m_voxelRenderer->render(m_scene->objects(), m_lights, m_camera, window().aspectRatio(), m_renderSettings,
                             m_paused ? 1.0f : static_cast<float>(alpha));
     m_cpuRenderMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    m_frameRow.renderMs = m_cpuRenderMs;
+    m_frameRow.render = m_voxelRenderer->stats();
+    m_frameRow.features = profileFeatureBits();
+    m_frameRow.valid = true;
     if (!m_screenshotPath.empty() && m_profileStart > 0.0 && glfwGetTime() - m_profileStart >= m_screenshotTime) {
         if (!m_screenshotAB) {
             saveScreenshot(m_screenshotPath); // before ImGui, so the panel isn't in it
@@ -852,6 +950,13 @@ void SandboxApp::onImGui() {
     ImGui::Checkbox("Show AO", &m_renderSettings.showAO);
     ImGui::SliderFloat("SSAO radius", &m_renderSettings.ssaoRadius, 0.1f, 3.0f, "%.2f m");
     ImGui::SliderFloat("SSAO strength", &m_renderSettings.ssaoStrength, 0.2f, 4.0f);
+    ImGui::Checkbox("SSAO half res", &m_renderSettings.ssaoHalfRes);
+    ImGui::SameLine();
+    ImGui::Checkbox("SSAO temporal", &m_renderSettings.ssaoTemporal);
+    if (m_renderSettings.ssaoTemporal) ImGui::SliderFloat("SSAO new per frame", &m_renderSettings.ssaoTemporalBlend, 0.05f, 1.0f, "%.2f");
+    ImGui::Checkbox("Coarse terrain shadows (cascades 1+)", &m_renderSettings.coarseTerrainShadows);
+    if (m_renderSettings.coarseTerrainShadows)
+        ImGui::SliderFloat("Coarse caster offset (far voxels)", &m_renderSettings.coarseShadowBias, 0.0f, 4.0f, "%.2f");
     static const int kSizes[] = {1024, 2048, 4096, 8192};
     int sizeIdx = 0;
     while (sizeIdx < 3 && kSizes[sizeIdx] < m_renderSettings.shadowMapSize) ++sizeIdx;

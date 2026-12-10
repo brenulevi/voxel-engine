@@ -7,6 +7,7 @@
 #include "voxel/world/Terrain.h"
 #include <atomic>
 #include <chrono>
+#include <fstream>
 #include <future>
 #include <glm/glm.hpp>
 #include <memory>
@@ -112,7 +113,10 @@ private:
     int m_screenshotAB = 0; // PROFILE_SCREENSHOT_AB=1: pause, save <path>_skip.bmp and <path>_noskip.bmp (2: same
                             // two frames without changing the setting, as a control; 3: <path>_on/_off.bmp with
                             // the hidden far terrain cull + early terrain test; 4: same with the coarse depth pre-pass)
-    void setProfileFeature(int feature, bool on); // feature: as PROFILE_SCREENSHOT_AB (1, 3, 4)
+    // feature: as PROFILE_SCREENSHOT_AB (1, 3, 4), 5 streaming (tile work in the background, add/upload
+    // budgets, prefetch), 6 coarse terrain shadows in cascades 1+, 7 half-res SSAO, 8 temporal SSAO,
+    // 9 per-voxel AO, 10 far-cascade redraw interval (8 frames vs none)
+    void setProfileFeature(int feature, bool on);
     int m_abStage = 0;
     double m_abElapsed = 0.0; // profile time when the A/B pictures started
     struct ProfileCam {
@@ -138,4 +142,22 @@ private:
     int m_profileFrames = 0;
     double m_profileWindowStart = 0.0;
     double m_profileStart = 0.0;
+    // PROFILE_TOGGLE="feature:seconds[,feature:seconds...]": features (setProfileFeature numbers) on,
+    // off, on, ... in one run; the per-frame log records which were on.
+    std::vector<std::pair<int, double>> m_profileToggles;
+    // PROFILE_FRAMES=path: one CSV row per frame (frame time and what that frame did), for
+    // percentiles and spikes. A frame's row is written when the next frame starts (that's when its
+    // length is known).
+    std::unique_ptr<std::ofstream> m_frameLog;
+    struct FrameRow {
+        bool valid = false;
+        double t = 0.0;
+        float physicsMs = 0.0f, terrainMs = 0.0f, renderMs = 0.0f;
+        int physicsSteps = 0;
+        voxel::Terrain::Stats terrain;
+        voxel::VoxelRenderStats render;
+        unsigned features = 0;
+    } m_frameRow;
+    unsigned profileFeatureBits() const;
+    void writeFrameRow(double frameMs);
 };
