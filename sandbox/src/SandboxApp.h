@@ -86,6 +86,21 @@ private:
     bool m_mouseAim = true;
     float m_aimYaw = 0.0f, m_aimPitch = 0.0f;
     bool m_freeLook = false;
+    // Mouse-aim camera state: it chases the aim with a little lag, trails the airplane on a spring
+    // (it drifts on screen when it pulls or speeds up), banks a little with it, widens the view with
+    // speed and shakes with G, stall buffet, ground roll and speed.
+    struct AimCam {
+        bool init = false;
+        float yaw = 0.0f, pitch = 0.0f, roll = 0.0f, fov = 70.0f;
+        glm::vec3 anchor{0.0f}, anchorVel{0.0f};
+        float shakeTime = 0.0f, shake = 0.0f;
+        float lagRate = 14.0f;    // how fast the view follows the aim (1/s)
+        float spring = 5.0f;      // how stiffly the camera follows the airplane (rad/s)
+        float bankFollow = 0.12f; // fraction of the airplane's bank the camera rolls with
+        float speedFov = 10.0f;   // degrees wider at high speed
+        float shakeScale = 1.0f;
+        float baseFov = 70.0f;    // degrees (the FOV slider)
+    } m_aimCam;
     glm::vec3 aimDirection() const;
     void updateAimCamera(float alpha);
     void drawAimMarkers();

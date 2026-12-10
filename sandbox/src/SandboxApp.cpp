@@ -267,6 +267,7 @@ void SandboxApp::spawnAirplane(glm::vec3 position, glm::quat rotation, float spe
     const glm::vec3 f = rotation * glm::vec3(0, 0, -1);
     m_aimYaw = std::atan2(-f.x, -f.z);
     m_aimPitch = std::asin(std::clamp(f.y, -1.0f, 1.0f));
+    m_aimCam.init = false;
     if (!m_flyCamera && !m_profileCam) { // so the terrain streams in around it right away
         if (m_mouseAim) updateAimCamera(1.0f);
         else updateChaseCamera(1.0f);
@@ -342,17 +343,77 @@ glm::vec3 SandboxApp::aimDirection() const {
     return {-std::sin(m_aimYaw) * std::cos(m_aimPitch), std::sin(m_aimPitch), -std::cos(m_aimYaw) * std::cos(m_aimPitch)};
 }
 
-// Mouse-aim camera: behind the airplane along the aim (or the free-look direction), horizon level.
+// Mouse-aim camera: behind the airplane along the aim (or the free-look direction), horizon
+// nearly level. It is not rigidly attached: the view eases after the aim, the camera trails the
+// airplane on a spring, rolls a little with its bank, widens with speed and shakes with the load.
 void SandboxApp::updateAimCamera(float alpha) {
     if (!m_plane) return;
+    AimCam& c = m_aimCam;
+    const float dt = std::clamp(float(m_frameDt), 0.0f, 0.1f);
     const glm::vec3 p = glm::mix(m_plane->prevPosition, m_plane->position, alpha);
-    const float yaw = m_aimYaw + m_orbitYaw, pitch = std::clamp(m_aimPitch + m_orbitPitch, -1.5f, 1.5f);
-    const glm::vec3 dir(-std::sin(yaw) * std::cos(pitch), std::sin(pitch), -std::cos(yaw) * std::cos(pitch));
-    // Look slightly down on the airplane: it sits a bit below the screen center, the aim above it.
-    glm::vec3 cam = p - dir * m_chaseDistance + glm::vec3(0, 0.18f * m_chaseDistance, 0);
+    const auto* t = m_airplane ? &m_airplane->telemetry() : nullptr;
+    const glm::vec3 vel = t ? t->velocity : glm::vec3(0.0f);
+    const float targetYaw = m_aimYaw + m_orbitYaw, targetPitch = std::clamp(m_aimPitch + m_orbitPitch, -1.5f, 1.5f);
+    if (!c.init || dt <= 0.0f) {
+        c = AimCam{.lagRate = c.lagRate, .spring = c.spring, .bankFollow = c.bankFollow, .speedFov = c.speedFov, .shakeScale = c.shakeScale, .baseFov = c.baseFov};
+        c.init = true;
+        c.yaw = targetYaw;
+        c.pitch = targetPitch;
+        c.anchor = p;
+        c.anchorVel = vel;
+        c.fov = c.baseFov;
+    }
+    // View direction eases after the aim (wrapping yaw).
+    const float k = 1.0f - std::exp(-dt * c.lagRate);
+    c.yaw += std::remainder(targetYaw - c.yaw, glm::two_pi<float>()) * k;
+    c.pitch += (targetPitch - c.pitch) * k;
+    // Anchor: a critically damped spring that matches the airplane's velocity, so it lags only
+    // under acceleration (pulling G, throttle, crashes), never at a steady speed.
+    {
+        const int n = std::max(1, int(std::ceil(dt / 0.01f)));
+        const float h = dt / float(n), w = c.spring;
+        for (int i = 0; i < n; ++i) {
+            c.anchorVel += (w * w * (p - c.anchor) - 2.0f * w * (c.anchorVel - vel)) * h;
+            c.anchor += c.anchorVel * h;
+        }
+        const glm::vec3 lag = c.anchor - p; // keep it within a few meters (teleports, explosions)
+        if (glm::length(lag) > 6.0f) c.anchor = p + glm::normalize(lag) * 6.0f;
+    }
+    const float speed = t ? t->airspeed : 0.0f;
+    const float fast = std::clamp((speed - 40.0f) / 70.0f, 0.0f, 1.0f);
+    // Roll a little with the airplane's bank (capped), so turns feel like turns.
+    const float bank = t ? t->bank : 0.0f;
+    c.roll += (std::clamp(bank * c.bankFollow, -0.2f, 0.2f) - c.roll) * (1.0f - std::exp(-dt * 3.0f));
+    // Field of view widens with speed.
+    c.fov += (c.baseFov + c.speedFov * fast - c.fov) * (1.0f - std::exp(-dt * 2.0f));
+    m_camera.fovY = glm::radians(c.fov);
+    // Shake: G load past 2.5, stall buffet, rolling on the ground, a little at high speed.
+    float target = 0.0f;
+    if (t) {
+        target += std::clamp((std::abs(t->gLoad - 1.0f) - 1.5f) * 0.25f, 0.0f, 1.0f);
+        if (t->stalled && t->wheelsOnGround == 0) target += 0.8f;
+        if (t->wheelsOnGround > 0) target += std::clamp(t->groundSpeed / 30.0f, 0.0f, 1.0f) * 0.5f;
+        target += fast * fast * 0.25f;
+        target += std::clamp(t->lastImpact / 10.0f, 0.0f, 2.0f);
+    }
+    c.shake += (target * c.shakeScale - c.shake) * (1.0f - std::exp(-dt * 6.0f));
+    c.shakeTime += dt;
+    auto wobble = [&](float a, float b, float d) {
+        const float s = c.shakeTime;
+        return std::sin(s * a) * 0.5f + std::sin(s * b + 1.7f) * 0.3f + std::sin(s * d + 4.1f) * 0.2f;
+    };
+    const float amp = glm::radians(0.45f) * c.shake;
+    const float shYaw = amp * wobble(23.0f, 37.0f, 51.0f), shPitch = amp * wobble(29.0f, 43.0f, 61.0f);
+
+    const glm::vec3 dir(-std::sin(c.yaw) * std::cos(c.pitch), std::sin(c.pitch), -std::cos(c.yaw) * std::cos(c.pitch));
+    // A bit farther back when fast; it looks slightly down on the airplane, which sits a bit
+    // below the screen center with the aim above it.
+    const float dist = m_chaseDistance * (1.0f + 0.15f * fast);
+    glm::vec3 cam = c.anchor - dir * dist + glm::vec3(0, 0.18f * dist, 0);
     cam.y = std::max(cam.y, groundHeight(cam.x, cam.z) + 0.8f);
     m_camera.position = cam;
-    m_camera.orientation = glm::quatLookAt(dir, glm::vec3(0, 1, 0));
+    m_camera.orientation = glm::quatLookAt(dir, glm::vec3(0, 1, 0)) * glm::angleAxis(-c.roll, glm::vec3(0, 0, 1)) *
+                           glm::angleAxis(shYaw, glm::vec3(0, 1, 0)) * glm::angleAxis(shPitch, glm::vec3(1, 0, 0));
 }
 
 // Aim circle (where the instructor flies to) and the nose cross (where the airplane points).
@@ -782,6 +843,10 @@ void SandboxApp::readProfileEnv() {
         if (m_screenshotWithHud) m_showDebug = false;
     }
     if (const char* v = env("PLANE_AUTO")) m_autopilot = std::atoi(v) != 0; // test pilot flies the airplane
+    if (const char* v = env("PROFILE_FREE_CURSOR")) m_freeCursor = std::atoi(v) != 0; // start with the cursor shown (Tab)
+    // VOXEL_SOFT_CURSOR=1: hide the system cursor and let ImGui draw it in the frame (test for
+    // compositor stalls while the free cursor moves).
+    if (const char* v = env("VOXEL_SOFT_CURSOR")) ImGui::GetIO().MouseDrawCursor = std::atoi(v) != 0;
     if (const char* v = env("PLANE_FLY_CAM")) m_flyCamera = std::atoi(v) != 0;
     if (const char* v = env("PROFILE_NIGHT")) setNight(std::atoi(v) != 0);
     if (any) {
@@ -1114,7 +1179,11 @@ void SandboxApp::onRender(double alpha) {
     if (m_plane && !m_flyCamera && !m_profileCam) {
         const float a = m_paused ? 1.0f : static_cast<float>(alpha);
         if (m_mouseAim) updateAimCamera(a);
-        else updateChaseCamera(a);
+        else {
+            m_aimCam.init = false;
+            m_camera.fovY = glm::radians(m_aimCam.baseFov);
+            updateChaseCamera(a);
+        }
     }
     m_cloudRenderer->prepare(m_renderSettings, m_cloudSettings); // cloud shadows, before the scene is lit
     // This frame's lamps: sprites for every distance, point lights for what they light up close.
@@ -1247,6 +1316,13 @@ void SandboxApp::onImGui() {
     if (ImGui::Checkbox("Free fly camera (V, debug)", &fly)) setFlyCamera(fly);
     ImGui::SameLine();
     ImGui::Checkbox("Mouse aim (M)", &m_mouseAim);
+    if (m_mouseAim) {
+        ImGui::SliderFloat("Camera lag", &m_aimCam.lagRate, 4.0f, 40.0f, "%.0f /s");
+        ImGui::SliderFloat("Camera spring", &m_aimCam.spring, 2.0f, 15.0f, "%.1f");
+        ImGui::SliderFloat("Camera bank", &m_aimCam.bankFollow, 0.0f, 0.4f, "%.2f");
+        ImGui::SliderFloat("Speed FOV", &m_aimCam.speedFov, 0.0f, 20.0f, "%.0f deg");
+        ImGui::SliderFloat("Camera shake", &m_aimCam.shakeScale, 0.0f, 2.0f, "%.1f");
+    }
     ImGui::SameLine();
     ImGui::Checkbox("Keyboard camera banks", &m_chaseFollowBank);
     ImGui::SliderFloat("Chase distance", &m_chaseDistance, 6.0f, 80.0f, "%.0f m");
@@ -1261,7 +1337,7 @@ void SandboxApp::onImGui() {
     ImGui::Text("Pos: %.1f %.1f %.1f", m_camera.position.x, m_camera.position.y, m_camera.position.z);
     ImGui::SliderFloat("Speed", &m_cameraController.speed, 0.5f, 100.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
     float fovDeg = glm::degrees(m_camera.fovY);
-    if (ImGui::SliderFloat("FOV", &fovDeg, 30.0f, 110.0f)) m_camera.fovY = glm::radians(fovDeg);
+    if (ImGui::SliderFloat("FOV", &fovDeg, 30.0f, 110.0f)) m_camera.fovY = glm::radians(m_aimCam.baseFov = fovDeg);
 
     ImGui::SeparatorText("Rendering");
     if (ImGui::SliderFloat3("Sun dir", &m_renderSettings.sunDirection.x, -1.0f, 1.0f)) {

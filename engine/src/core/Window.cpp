@@ -1,5 +1,7 @@
 #include "voxel/core/Window.h"
 #include "voxel/core/Log.h"
+#include <cstdlib>
+#include <string>
 #include <glad/gl.h>
 #include <GLFW/glfw3.h>
 #include <stdexcept>
@@ -15,6 +17,13 @@ static Input& inputFrom(GLFWwindow* w) {
 Window::Window(const WindowConfig& config) : m_vsync(config.vsync) {
     if (s_windowCount == 0) {
         glfwSetErrorCallback([](int code, const char* desc) { log::error("GLFW ", code, ": ", desc); });
+        // VOXEL_PLATFORM=x11|wayland picks the GLFW backend (default: GLFW's choice, Wayland on a
+        // Wayland session).
+        if (const char* p = std::getenv("VOXEL_PLATFORM")) {
+            const std::string v = p;
+            if (v == "x11") glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_X11);
+            if (v == "wayland") glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_WAYLAND);
+        }
         if (!glfwInit()) throw std::runtime_error("glfwInit failed");
     }
 
@@ -39,6 +48,10 @@ Window::Window(const WindowConfig& config) : m_vsync(config.vsync) {
     setVSync(m_vsync);
 
     glfwSetWindowUserPointer(m_window, this);
+    {
+        const int p = glfwGetPlatform();
+        log::info("GLFW platform: ", p == GLFW_PLATFORM_WAYLAND ? "Wayland" : p == GLFW_PLATFORM_X11 ? "X11" : "other");
+    }
     // Installed before ImGui so its backend chains to these callbacks.
     glfwSetKeyCallback(m_window, [](GLFWwindow* w, int key, int, int action, int) { inputFrom(w).onKey(key, action); });
     glfwSetMouseButtonCallback(m_window, [](GLFWwindow* w, int b, int action, int) { inputFrom(w).onMouseButton(b, action); });
