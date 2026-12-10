@@ -7,9 +7,11 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
-namespace voxel {
+namespace voxel { class Scene; }
 
-class Scene;
+namespace game {
+using namespace voxel; // engine types (VoxelObject, Scene, LightSprites...)
+
 
 // --- Description of an airplane ---------------------------------------------------------
 // Body space is the voxel object's: origin at the grid center, -Z forward (the nose), +Y up,
@@ -162,4 +164,4 @@ private:
     float m_engineHealth = 1.0f;
 };
 
-} // namespace voxel
+} // namespace game

@@ -1,9 +1,9 @@
-#include "voxel/vehicles/NavLights.h"
+#include "vehicles/NavLights.h"
 #include "voxel/world/VoxelObject.h"
 #include <cmath>
 #include <limits>
 
-namespace voxel {
+namespace game {
 
 NavLights NavLights::fromObject(const VoxelObject& o) {
     NavLights n;
@@ -91,4 +91,4 @@ void NavLights::emit(const VoxelObject& o, float alpha, double time, std::vector
     }
 }
 
-} // namespace voxel
+} // namespace game

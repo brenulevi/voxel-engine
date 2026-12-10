@@ -24,13 +24,9 @@ struct CloudLayerSettings {
 // single cumulonimbus at CloudSettings::stormCenter (it may cross the others in height).
 enum CloudLayer { kCloudStratus, kCloudCumulus, kCloudCirrus, kCloudStorm, kCloudLayerCount };
 
-// Predefined weather: a full set of cloud layers (see applyWeather).
-enum class CloudWeather { Clear, Fair, Cloudy, Overcast, Thunderstorm, Custom };
-inline constexpr const char* kCloudWeatherNames[] = {"Clear", "Fair", "Cloudy", "Overcast", "Thunderstorm", "Custom"};
-
 struct CloudSettings {
     bool enabled = true;
-    // Heights are kept low enough for the trainer (about 5 m/s climb) to reach and fly through.
+    // Default layers; a game sets its own (e.g. from weather presets).
     // Stratus: a flat, low grey sheet with holes.
     CloudLayerSettings stratus{false, 250.0f, 40.0f, 0.6f, 0.03f, 0.0f, 0.8f};
     // Cumulus: fair-weather puffs.
@@ -54,9 +50,6 @@ struct CloudSettings {
         return i == kCloudStratus ? stratus : i == kCloudCumulus ? cumulus : i == kCloudCirrus ? cirrus : storm;
     }
     const CloudLayerSettings& layer(int i) const { return const_cast<CloudSettings*>(this)->layer(i); }
-
-    // Sets the layers for a weather. Keeps wind, quality settings and stormCenter. Custom changes nothing.
-    void applyWeather(CloudWeather weather);
 };
 
 // Draws the cloud layers over the frame the VoxelRenderer just composited. Per layer: generates the

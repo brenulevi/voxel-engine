@@ -1,5 +1,5 @@
 #pragma once
-#include "voxel/vehicles/Airplane.h"
+#include "vehicles/Airplane.h"
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <optional>
@@ -26,8 +26,8 @@ struct FighterHudInput {
     glm::mat4 viewProj{1.0f};
     glm::vec2 screen{1.0f};  // window size, in ImGui's coordinates
     glm::quat planeRotation{1.0f, 0.0f, 0.0f, 0.0f};
-    voxel::AirplaneTelemetry telemetry;
-    voxel::AirplaneControls surfaces;   // throttle, flaps, brakes as they are now
+    game::AirplaneTelemetry telemetry;
+    game::AirplaneControls surfaces;   // throttle, flaps, brakes as they are now
     std::optional<glm::vec3> aim;       // mouse-aim direction, when mouse aim is on
     double time = 0.0;                  // seconds, for flashing warnings
     bool autopilot = false;

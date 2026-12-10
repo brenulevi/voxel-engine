@@ -21,46 +21,6 @@ struct ShadowBlockGpu {
 };
 } // namespace
 
-void CloudSettings::applyWeather(CloudWeather w) {
-    if (w == CloudWeather::Custom) return;
-    enabled = true;
-    stratus.enabled = cumulus.enabled = cirrus.enabled = storm.enabled = false;
-    stratus.density = 0.03f;
-    cumulus.density = 0.06f;
-    shadowStrength = 0.85f;
-    switch (w) {
-    case CloudWeather::Clear:
-        cirrus.enabled = true;
-        cirrus.coverage = 0.35f;
-        break;
-    case CloudWeather::Fair:
-        cumulus.enabled = cirrus.enabled = true;
-        cumulus.coverage = 0.35f;
-        cirrus.coverage = 0.5f;
-        break;
-    case CloudWeather::Cloudy:
-        stratus.enabled = cumulus.enabled = true;
-        stratus.coverage = 0.5f;
-        cumulus.coverage = 0.55f;
-        break;
-    case CloudWeather::Overcast:
-        stratus.enabled = cumulus.enabled = true;
-        stratus.coverage = 0.95f;
-        stratus.density = 0.05f;
-        cumulus.coverage = 0.4f;
-        shadowStrength = 0.95f;
-        break;
-    case CloudWeather::Thunderstorm:
-        storm.enabled = cumulus.enabled = cirrus.enabled = true;
-        storm.coverage = 0.8f;
-        cumulus.coverage = 0.45f;
-        cirrus.coverage = 0.45f;
-        shadowStrength = 0.95f;
-        break;
-    default: break;
-    }
-}
-
 CloudRenderer::CloudRenderer(const std::string& shaderDir)
     : m_genShader(Shader::compute(shaderDir + "/clouds_gen.comp")),
       m_brickShader(Shader::compute(shaderDir + "/clouds_bricks.comp")),

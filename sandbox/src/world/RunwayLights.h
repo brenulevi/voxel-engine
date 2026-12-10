@@ -6,7 +6,8 @@
 #include <vector>
 #include <glm/glm.hpp>
 
-namespace voxel {
+namespace game {
+using namespace voxel; // engine types (VoxelObject, Scene, LightSprites...)
 
 // Night lighting for a TerrainMap runway, laid out like a real one:
 //  - white edge lights every `edgeSpacing` m on both sides, just off the pavement;
@@ -41,4 +42,4 @@ private:
     std::vector<glm::vec3> m_rabbit[2];      // per end, from far out toward the threshold
 };
 
-} // namespace voxel
+} // namespace game

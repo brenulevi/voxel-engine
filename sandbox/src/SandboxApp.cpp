@@ -119,7 +119,7 @@ voxel::VoxelObject makeCrate(int size) {
 void SandboxApp::onInit() {
     m_voxelRenderer = std::make_unique<voxel::VoxelRenderer>(engineAssetPath("shaders"));
     m_cloudRenderer = std::make_unique<voxel::CloudRenderer>(engineAssetPath("shaders"));
-    m_cloudSettings.applyWeather(m_weather); // the storm sits at the map center (the world origin)
+    game::applyWeather(m_cloudSettings, m_weather); // the storm sits at the map center (the world origin)
     m_lightSprites = std::make_unique<voxel::LightSpriteRenderer>(engineAssetPath("shaders"));
     m_scene = std::make_unique<voxel::Scene>();
 
@@ -253,13 +253,13 @@ float SandboxApp::groundHeight(float x, float z) const {
 
 void SandboxApp::spawnAirplane(glm::vec3 position, glm::quat rotation, float speed, float throttle) {
     if (m_plane && m_scene->contains(m_plane)) m_scene->remove(m_plane);
-    voxel::AirplaneModel model = voxel::buildTrainerAirplane();
+    game::AirplaneModel model = game::buildTrainerAirplane();
     model.object.position = position;
     model.object.rotation = rotation;
-    m_airplane = std::make_unique<voxel::Airplane>(model.spec);
+    m_airplane = std::make_unique<game::Airplane>(model.spec);
     m_plane = &m_scene->add(std::move(model.object), voxel::BodyType::Dynamic, rotation * glm::vec3(0, 0, -speed));
     m_airplane->attach(*m_scene, *m_plane);
-    m_navLights = [&] { auto n = voxel::NavLights::fromObject(*m_plane); n.navigation = m_navLights.navigation; n.strobes = m_navLights.strobes; return n; }();
+    m_navLights = [&] { auto n = game::NavLights::fromObject(*m_plane); n.navigation = m_navLights.navigation; n.strobes = m_navLights.strobes; return n; }();
     m_airplane->controls.throttle = throttle;
     voxel::log::info("Airplane spawned at (", position.x, ", ", position.y, ", ", position.z, ")");
     m_chaseInit = false;
@@ -350,7 +350,7 @@ void SandboxApp::flyMouseAim(float dt) {
     st.rotation = m_plane->rotation;
     st.angularVelocity = glm::inverse(m_plane->rotation) * ph.angularVelocity(m_plane->physicsBody);
     st.velocity = ph.linearVelocity(m_plane->physicsBody);
-    const voxel::AirplaneControls a = m_aimPilot.fly(st, aimDirection(), dt);
+    const game::AirplaneControls a = m_aimPilot.fly(st, aimDirection(), dt);
     auto& c = m_airplane->controls;
     auto pick = [](float key, float pilot) { return std::abs(key) > 0.01f ? key : pilot; };
     c.pitch = pick(m_keyStick.pitch, a.pitch);
@@ -847,8 +847,8 @@ void SandboxApp::readProfileEnv() {
     if (const char* v = env("PROFILE_COUNT")) { m_renderSettings.countFragments = std::atoi(v) != 0; any = true; }
     if (const char* v = env("PROFILE_CLOUDS")) { m_cloudSettings.enabled = std::atoi(v) != 0; any = true; }
     if (const char* v = env("PROFILE_WEATHER")) { // Clear, Fair, Cloudy, Overcast, Thunderstorm
-        for (int i = 0; i < int(voxel::CloudWeather::Custom); ++i)
-            if (std::string(v) == voxel::kCloudWeatherNames[i]) m_cloudSettings.applyWeather(m_weather = voxel::CloudWeather(i));
+        for (int i = 0; i < int(game::Weather::Custom); ++i)
+            if (std::string(v) == game::kWeatherNames[i]) game::applyWeather(m_cloudSettings, m_weather = game::Weather(i));
     }
     if (const char* v = env("PROFILE_CLOUD_COVERAGE")) m_cloudSettings.cumulus.coverage = float(std::atof(v));
     if (const char* v = env("PROFILE_CLOUD_STRATUS")) m_cloudSettings.stratus.enabled = std::atoi(v) != 0;
@@ -1585,9 +1585,9 @@ void SandboxApp::cloudsUi() {
     ImGui::SetNextItemWidth(150.0f);
     ImGui::SliderFloat("Shadow strength", &c.shadowStrength, 0.0f, 1.0f);
     int weather = int(m_weather);
-    if (ImGui::Combo("Weather", &weather, voxel::kCloudWeatherNames, IM_ARRAYSIZE(voxel::kCloudWeatherNames))) {
-        m_weather = voxel::CloudWeather(weather);
-        c.applyWeather(m_weather);
+    if (ImGui::Combo("Weather", &weather, game::kWeatherNames, IM_ARRAYSIZE(game::kWeatherNames))) {
+        m_weather = game::Weather(weather);
+        game::applyWeather(c, m_weather);
     }
     static const char* kNames[] = {"Stratus (low sheet)", "Cumulus", "Cirrus (high streaks)", "Storm (one cumulonimbus)"};
     bool edited = false;
@@ -1611,7 +1611,7 @@ void SandboxApp::cloudsUi() {
         }
         ImGui::PopID();
     }
-    if (edited) m_weather = voxel::CloudWeather::Custom;
+    if (edited) m_weather = game::Weather::Custom;
     ImGui::SliderFloat2("Wind (m/s)", &c.wind.x, -50.0f, 50.0f, "%.1f");
     ImGui::SliderFloat("Cloud ambient", &c.ambient, 0.0f, 3.0f);
     ImGui::SliderFloat("Silver lining", &c.silverLining, 0.0f, 1.0f);

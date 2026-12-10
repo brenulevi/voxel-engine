@@ -4,9 +4,11 @@
 #include <vector>
 #include <glm/glm.hpp>
 
-namespace voxel {
+namespace voxel { class VoxelObject; }
 
-class VoxelObject;
+namespace game {
+using namespace voxel; // engine types (VoxelObject, Scene, LightSprites...)
+
 
 // An aircraft's exterior lights: red (left) and green (right) wingtip navigation lights, a white
 // tail light, and white anti-collision strobes on the wingtips (a double flash every 1.2 s).
@@ -31,4 +33,4 @@ struct NavLights {
               std::vector<PointLight>& lights) const;
 };
 
-} // namespace voxel
+} // namespace game

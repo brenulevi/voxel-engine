@@ -1,8 +1,8 @@
 // Headless flight-model checks: no window, just the Scene, Jolt and the airplane.
 //   flighttest            all scenarios
 //   flighttest <name>     one of: trim, takeoff, stall, roll, damage, aim, turn, climb
-#include "../src/MouseAimPilot.h"
-#include "voxel/vehicles/Airplane.h"
+#include "MouseAimPilot.h"
+#include "vehicles/Airplane.h"
 #include <optional>
 #include "voxel/world/Scene.h"
 #include <cmath>
@@ -12,6 +12,7 @@
 #include <glm/gtc/quaternion.hpp>
 
 using namespace voxel;
+using namespace game;
 
 namespace {
 

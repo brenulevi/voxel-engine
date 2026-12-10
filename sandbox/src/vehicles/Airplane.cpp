@@ -1,11 +1,11 @@
-#include "voxel/vehicles/Airplane.h"
+#include "vehicles/Airplane.h"
 #include "voxel/core/Log.h"
 #include "voxel/physics/PhysicsWorld.h"
 #include "voxel/world/Scene.h"
 #include <algorithm>
 #include <cmath>
 
-namespace voxel {
+namespace game {
 
 namespace {
 
@@ -613,4 +613,4 @@ void Airplane::wheels(Scene& scene, VoxelObject& object, float dt, const GroundH
     m_telemetry.wheelsOnGround = contacts;
 }
 
-} // namespace voxel
+} // namespace game

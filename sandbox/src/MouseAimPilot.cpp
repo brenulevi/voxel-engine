@@ -9,9 +9,9 @@ float smooth01(float a, float b, float x) {
 }
 } // namespace
 
-voxel::AirplaneControls MouseAimPilot::fly(const State& s, glm::vec3 aim, float dt) {
+game::AirplaneControls MouseAimPilot::fly(const State& s, glm::vec3 aim, float dt) {
     const Gains& k = gains;
-    voxel::AirplaneControls c;
+    game::AirplaneControls c;
     const glm::quat inv = glm::inverse(s.rotation);
     const glm::vec3 w = s.angularVelocity;
     const glm::vec3 d = glm::normalize(inv * glm::normalize(aim)); // aim in body space (-Z = nose)

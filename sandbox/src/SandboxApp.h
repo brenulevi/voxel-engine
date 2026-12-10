@@ -7,9 +7,10 @@
 #include "voxel/render/LightSprites.h"
 #include "voxel/render/Shader.h"
 #include "voxel/render/VoxelRenderer.h"
-#include "voxel/vehicles/Airplane.h"
-#include "voxel/vehicles/NavLights.h"
-#include "voxel/world/RunwayLights.h"
+#include "vehicles/Airplane.h"
+#include "vehicles/NavLights.h"
+#include "world/RunwayLights.h"
+#include "world/Weather.h"
 #include "voxel/world/Scene.h"
 #include "voxel/world/Terrain.h"
 #include <atomic>
@@ -69,7 +70,7 @@ private:
     FighterHud m_hud;
     bool m_screenshotWithHud = false; // PROFILE_SCREENSHOT_HUD=1: the screenshot is taken after the UI is drawn
     float groundHeight(float x, float z) const;
-    std::unique_ptr<voxel::Airplane> m_airplane;
+    std::unique_ptr<game::Airplane> m_airplane;
     voxel::VoxelObject* m_plane = nullptr; // owned by the scene; null when there is none
     bool m_flyCamera = false;              // debug: free camera instead of the chase camera
     std::optional<voxel::TerrainMap::Runway> m_runway;
@@ -108,7 +109,7 @@ private:
     void moveAim(glm::vec2 mouseDelta);
     void flyMouseAim(float dt);
     MouseAimPilot m_aimPilot;
-    voxel::AirplaneControls m_keyStick; // stick and rudder from the keys this frame
+    game::AirplaneControls m_keyStick; // stick and rudder from the keys this frame
     void updateAimCamera(float alpha);
     void drawAimMarkers();
 
@@ -117,14 +118,14 @@ private:
     voxel::VoxelRenderSettings m_renderSettings;
     std::unique_ptr<voxel::CloudRenderer> m_cloudRenderer;
     voxel::CloudSettings m_cloudSettings;
-    voxel::CloudWeather m_weather = voxel::CloudWeather::Fair;
+    game::Weather m_weather = game::Weather::Fair;
     void cloudsUi();
     // Lights seen from afar (glowing sprites + bloom): runway lights and the airplane's
     // navigation lights. Each frame's sprites and point lights are gathered in onRender.
     std::unique_ptr<voxel::LightSpriteRenderer> m_lightSprites;
     voxel::LightSpriteSettings m_lightSpriteSettings;
-    voxel::RunwayLights m_runwayLights;
-    voxel::NavLights m_navLights;
+    game::RunwayLights m_runwayLights;
+    game::NavLights m_navLights;
     bool m_runwayLightsOn = true;
     std::vector<voxel::LightSprite> m_frameSprites;
     std::vector<voxel::PointLight> m_frameLights; // m_lights + the lamps' near-field light

@@ -15,10 +15,7 @@ add_library(voxel_engine STATIC
     src/world/Noise.cpp
     src/world/TerrainMap.cpp
     src/world/Terrain.cpp
-    src/world/RunwayLights.cpp
     src/physics/PhysicsWorld.cpp
-    src/vehicles/Airplane.cpp
-    src/vehicles/NavLights.cpp
     src/io/VoxFile.cpp
     src/ui/StrokeFont.cpp
     src/ui/VectorCanvas.cpp

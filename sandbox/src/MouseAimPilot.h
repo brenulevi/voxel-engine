@@ -1,5 +1,5 @@
 #pragma once
-#include <voxel/vehicles/Airplane.h>
+#include "vehicles/Airplane.h"
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
@@ -36,7 +36,7 @@ public:
     } gains;
 
     // Stick and rudder (pitch, roll, yaw) for this fixed step; throttle, flaps and brakes untouched.
-    voxel::AirplaneControls fly(const State& s, glm::vec3 aim, float dt);
+    game::AirplaneControls fly(const State& s, glm::vec3 aim, float dt);
     void reset() {
         m_pitchTrim = m_yawTrim = m_turnPull = 0.0f;
         m_hasPrev = false;

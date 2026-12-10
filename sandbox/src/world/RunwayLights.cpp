@@ -1,7 +1,7 @@
-#include "voxel/world/RunwayLights.h"
+#include "world/RunwayLights.h"
 #include <cmath>
 
-namespace voxel {
+namespace game {
 
 void RunwayLights::build(const TerrainMap::Runway& r, const GroundHeightFn& groundHeight) {
     m_static.clear();
@@ -99,4 +99,4 @@ void RunwayLights::emit(double time, std::vector<LightSprite>& sprites, std::vec
     }
 }
 
-} // namespace voxel
+} // namespace game
