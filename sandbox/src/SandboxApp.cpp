@@ -259,7 +259,13 @@ void SandboxApp::spawnAirplane(glm::vec3 position, glm::quat rotation, float spe
     voxel::log::info("Airplane spawned at (", position.x, ", ", position.y, ", ", position.z, ")");
     m_chaseInit = false;
     m_orbitYaw = m_orbitPitch = 0.0f;
-    if (!m_flyCamera && !m_profileCam) updateChaseCamera(1.0f); // so the terrain streams in around it right away
+    const glm::vec3 f = rotation * glm::vec3(0, 0, -1);
+    m_aimYaw = std::atan2(-f.x, -f.z);
+    m_aimPitch = std::asin(std::clamp(f.y, -1.0f, 1.0f));
+    if (!m_flyCamera && !m_profileCam) { // so the terrain streams in around it right away
+        if (m_mouseAim) updateAimCamera(1.0f);
+        else updateChaseCamera(1.0f);
+    }
 }
 
 void SandboxApp::spawnOnRunway() {
@@ -309,18 +315,62 @@ void SandboxApp::updateAirplaneControls(float dt) {
     if (keys && in.keyPressed(GLFW_KEY_F)) c.flaps = c.flaps < 0.25f ? 0.5f : c.flaps < 0.75f ? 1.0f : 0.0f;
 
     if (m_autopilot) {
-        // Test pilot (PLANE_AUTO=1): full power, rotate at 28 m/s, climb at 8 degrees to 150 m above
-        // the ground, then hold altitude in a gentle right turn.
+        // Test pilot (PLANE_AUTO=1), through mouse aim: full power, aim level until 30 m/s, then
+        // 12 degrees up until 150 m above the ground, then level in a slow right turn.
         const auto& t = m_airplane->telemetry();
+        m_mouseAim = true;
         c.throttle = 1.0f;
         c.flaps = 0.0f;
-        const bool climbing = t.heightAboveGround < 150.0f;
-        float targetPitch = t.wheelsOnGround > 0 && t.airspeed < 28.0f ? 0.0f : climbing ? glm::radians(8.0f) : 0.0f;
-        if (!climbing) targetPitch = std::clamp(-t.verticalSpeed * 0.02f, -0.15f, 0.15f) + glm::radians(2.0f);
-        c.pitch = std::clamp((targetPitch - t.pitch) * 4.0f, -1.0f, 1.0f);
-        const float targetBank = climbing ? 0.0f : glm::radians(20.0f);
-        c.roll = std::clamp((targetBank - t.bank) * 2.0f, -1.0f, 1.0f);
-        c.yaw = 0.0f;
+        if (t.wheelsOnGround > 0 && t.airspeed < 30.0f) m_aimPitch = 0.0f;
+        else if (t.heightAboveGround < 150.0f) m_aimPitch = glm::radians(12.0f);
+        else {
+            m_aimPitch = glm::radians(2.0f);
+            m_aimYaw -= 0.15f * dt;
+        }
+    }
+    // The instructor flies towards the aim; held keys still override their axis.
+    if (m_mouseAim) m_airplane->aim = aimDirection();
+    else m_airplane->aim.reset();
+}
+
+glm::vec3 SandboxApp::aimDirection() const {
+    return {-std::sin(m_aimYaw) * std::cos(m_aimPitch), std::sin(m_aimPitch), -std::cos(m_aimYaw) * std::cos(m_aimPitch)};
+}
+
+// Mouse-aim camera: behind the airplane along the aim (or the free-look direction), horizon level.
+void SandboxApp::updateAimCamera(float alpha) {
+    if (!m_plane) return;
+    const glm::vec3 p = glm::mix(m_plane->prevPosition, m_plane->position, alpha);
+    const float yaw = m_aimYaw + m_orbitYaw, pitch = std::clamp(m_aimPitch + m_orbitPitch, -1.5f, 1.5f);
+    const glm::vec3 dir(-std::sin(yaw) * std::cos(pitch), std::sin(pitch), -std::cos(yaw) * std::cos(pitch));
+    // Look slightly down on the airplane: it sits a bit below the screen center, the aim above it.
+    glm::vec3 cam = p - dir * m_chaseDistance + glm::vec3(0, 0.18f * m_chaseDistance, 0);
+    cam.y = std::max(cam.y, groundHeight(cam.x, cam.z) + 0.8f);
+    m_camera.position = cam;
+    m_camera.orientation = glm::quatLookAt(dir, glm::vec3(0, 1, 0));
+}
+
+// Aim circle (where the instructor flies to) and the nose cross (where the airplane points).
+void SandboxApp::drawAimMarkers() {
+    if (!m_plane || m_flyCamera || !m_mouseAim || !m_airplane) return;
+    const glm::mat4 vp = m_camera.projection(window().aspectRatio()) * m_camera.view();
+    const glm::vec2 size = glm::vec2(window().windowSize());
+    auto project = [&](glm::vec3 w, ImVec2& out) {
+        const glm::vec4 c = vp * glm::vec4(w, 1.0f);
+        if (c.w <= 0.0f) return false;
+        const glm::vec2 ndc = glm::vec2(c) / c.w;
+        out = ImVec2((ndc.x * 0.5f + 0.5f) * size.x, (0.5f - ndc.y * 0.5f) * size.y);
+        return true;
+    };
+    auto* dl = ImGui::GetBackgroundDrawList();
+    ImVec2 a, n;
+    const glm::vec3 p = m_plane->position;
+    if (project(p + aimDirection() * 1000.0f, a)) dl->AddCircle(a, 9.0f, IM_COL32(255, 255, 255, 220), 24, 2.0f);
+    const glm::vec3 nose = m_plane->rotation * glm::vec3(0, 0, -1);
+    if (project(p + nose * 1000.0f, n)) {
+        const ImU32 col = m_airplane->telemetry().stalled ? IM_COL32(255, 70, 60, 230) : IM_COL32(120, 255, 140, 230);
+        dl->AddLine(ImVec2(n.x - 10, n.y), ImVec2(n.x + 10, n.y), col, 2.0f);
+        dl->AddLine(ImVec2(n.x, n.y - 10), ImVec2(n.x, n.y + 10), col, 2.0f);
     }
 }
 
@@ -956,20 +1006,30 @@ void SandboxApp::onUpdate(double dt) {
     const bool uiHasMouse = voxel::ImGuiLayer::wantsMouse() && !window().cursorCaptured();
     bool looking = false;
     if (flying) {
-        // Mouse looks around the airplane; it drifts back behind it when the mouse rests.
         looking = !uiHasMouse && (!m_freeCursor || in.mouseDown(GLFW_MOUSE_BUTTON_RIGHT));
         const glm::vec2 md = looking ? in.mouseDelta() : glm::vec2(0.0f);
-        if (glm::dot(md, md) > 0.0f) {
+        const bool keysFree = !voxel::ImGuiLayer::wantsKeyboard();
+        if (keysFree && in.keyPressed(GLFW_KEY_M)) m_mouseAim = !m_mouseAim;
+        m_freeLook = keysFree && in.keyDown(GLFW_KEY_C);
+        if (m_mouseAim && !m_freeLook) {
+            // The mouse moves the aim; the camera follows it (free look springs back quickly).
+            m_aimYaw -= md.x * 0.0022f;
+            m_aimPitch = std::clamp(m_aimPitch - md.y * 0.0022f, glm::radians(-85.0f), glm::radians(85.0f));
+            const float k = std::exp(-float(dt) * 8.0f);
+            m_orbitYaw *= k;
+            m_orbitPitch *= k;
+        } else if (glm::dot(md, md) > 0.0f) {
+            // Look around the airplane; in keyboard mode it drifts back behind it when the mouse rests.
             m_orbitYaw -= md.x * 0.003f;
             m_orbitPitch = std::clamp(m_orbitPitch - md.y * 0.003f, glm::radians(-80.0f), glm::radians(80.0f));
             m_lastOrbitInput = glfwGetTime();
-        } else if (glfwGetTime() - m_lastOrbitInput > 1.5) {
+        } else if (!m_mouseAim && glfwGetTime() - m_lastOrbitInput > 1.5) {
             const float k = std::exp(-float(dt) * 2.0f);
             m_orbitYaw *= k;
             m_orbitPitch *= k;
         }
         if (looking && in.scrollDelta() != 0.0f) m_chaseDistance = std::clamp(m_chaseDistance * std::pow(0.9f, in.scrollDelta()), 6.0f, 80.0f);
-        if (!voxel::ImGuiLayer::wantsKeyboard() && in.keyPressed(GLFW_KEY_C)) m_orbitYaw = m_orbitPitch = 0.0f;
+        if (!m_mouseAim && keysFree && in.keyPressed(GLFW_KEY_C)) m_orbitYaw = m_orbitPitch = 0.0f;
     } else {
         looking = !uiHasMouse && m_cameraController.update(m_camera, in, static_cast<float>(dt));
     }
@@ -1023,7 +1083,11 @@ void SandboxApp::onRender(double alpha) {
     // The renderer clears and draws sky, ground, shadows and voxel objects.
     const auto t0 = std::chrono::steady_clock::now();
     if (m_abStage > 0 && m_screenshotAB != 2) setProfileFeature(m_screenshotAB, m_abStage <= 3); // PROFILE_SCREENSHOT_AB
-    if (m_plane && !m_flyCamera && !m_profileCam) updateChaseCamera(m_paused ? 1.0f : static_cast<float>(alpha));
+    if (m_plane && !m_flyCamera && !m_profileCam) {
+        const float a = m_paused ? 1.0f : static_cast<float>(alpha);
+        if (m_mouseAim) updateAimCamera(a);
+        else updateChaseCamera(a);
+    }
     m_cloudRenderer->prepare(m_renderSettings, m_cloudSettings); // cloud shadows, before the scene is lit
     m_voxelRenderer->render(m_scene->objects(), m_lights, m_camera, window().aspectRatio(), m_renderSettings,
                             m_paused ? 1.0f : static_cast<float>(alpha));
@@ -1077,7 +1141,7 @@ void SandboxApp::saveScreenshot(const std::string& path) {
 
 void SandboxApp::onImGui() {
     // Crosshair while mouse-looking. ImGui draw calls must happen inside the ImGui frame (onImGui), not onRender.
-    if (window().cursorCaptured()) {
+    if (window().cursorCaptured() && !(m_plane && !m_flyCamera && m_mouseAim)) {
         auto* dl = ImGui::GetBackgroundDrawList();
         ImVec2 c = ImGui::GetMainViewport()->GetCenter();
         dl->AddCircle(c, 3.0f, IM_COL32(255, 255, 255, 200), 12, 1.5f);
@@ -1101,6 +1165,7 @@ void SandboxApp::onImGui() {
         if (n > 2) dl->AddPolyline(pts, n, IM_COL32(255, 230, 120, 220), ImDrawFlags_Closed, 2.0f);
     }
 
+    drawAimMarkers();
     airplaneHud();
     if (!m_showDebug) return;
 
@@ -1130,7 +1195,9 @@ void SandboxApp::onImGui() {
     bool fly = m_flyCamera;
     if (ImGui::Checkbox("Free fly camera (V, debug)", &fly)) setFlyCamera(fly);
     ImGui::SameLine();
-    ImGui::Checkbox("Camera banks with it", &m_chaseFollowBank);
+    ImGui::Checkbox("Mouse aim (M)", &m_mouseAim);
+    ImGui::SameLine();
+    ImGui::Checkbox("Keyboard camera banks", &m_chaseFollowBank);
     ImGui::SliderFloat("Chase distance", &m_chaseDistance, 6.0f, 80.0f, "%.0f m");
     if (m_airplane) {
         ImGui::Checkbox("Crash damage", &m_airplane->crashDamage);
@@ -1285,8 +1352,9 @@ void SandboxApp::onImGui() {
     }
 
     ImGui::SeparatorText("Controls");
-    ImGui::TextUnformatted("Airplane: W/S pitch  |  A/D roll  |  Q/E rudder  |  Shift/Ctrl throttle\n"
-                           "B or Space: brakes  |  F: flaps  |  Mouse: look around  |  C: recenter\n"
+    ImGui::TextUnformatted("Airplane: Mouse: aim (the plane flies to the circle)  |  C (hold): look around\n"
+                           "Shift/Ctrl throttle  |  W/S, A/D, Q/E override pitch, roll, rudder\n"
+                           "B or Space: brakes  |  F: flaps  |  M: keyboard flying / mouse aim\n"
                            "G: spawn in the air  |  H: back to the runway  |  V: free fly camera (debug)\n"
                            "Fly camera: Mouse: look  |  WASD: move  |  Q/E: down/up\n"
                            "Tab: free the cursor for the panels (then hold RMB to look)\n"

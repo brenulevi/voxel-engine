@@ -210,7 +210,11 @@ AirplaneModel buildTrainerAirplane() {
 
     AirplaneSpec spec;
     spec.name = "trainer";
-    spec.mass = 1050.0f;
+    spec.mass = 1000.0f;
+    // A 300 hp aerobatic-class engine: climbs to cloud base (~900 m) in a minute and a half.
+    spec.enginePower = 220000.0f;
+    spec.staticThrust = 4800.0f;
+    spec.propWashSpeed = 28.0f;
 
     const float wingArea = 16.0f, wingAR = 6.25f, tailArea = 3.2f, tailAR = 3.6f, finArea = 1.5f, finAR = 1.7f;
     const float staticMargin = 0.12f; // of the chord
@@ -425,17 +429,61 @@ float Airplane::surfaceForce(const AeroSurface& s, float deflection, float flapS
     return a - shift; // the surface's own angle (with incidence), without the control shift
 }
 
+AirplaneControls Airplane::steer(glm::quat rot, glm::vec3 w, float bodyAlpha) const {
+    const Instructor& k = instructor;
+    AirplaneControls c;
+    const glm::vec3 d = glm::normalize(glm::inverse(rot) * *aim); // target direction in body space (-Z = nose)
+    const float off = std::acos(std::clamp(-d.z, -1.0f, 1.0f));   // angle between the nose and the target
+    // Pitch: pull or push the target onto the nose in the body's vertical plane.
+    const float pitchErr = std::atan2(d.y, std::max(-d.z, 0.05f));
+    // Yaw: rudder brings small sideways errors in (big ones are the bank's job).
+    const float yawErr = std::atan2(d.x, std::max(-d.z, 0.05f));
+    // Roll: far off the nose, bank so the target is straight "up" from the cockpit, then pull;
+    // near the nose, level the wings (bank angle around the nose, from the world's up).
+    const glm::vec3 upLocal = glm::inverse(rot) * glm::vec3(0, 1, 0);
+    const float levelErr = std::atan2(upLocal.x, upLocal.y); // world up leans to the left wing when banked right
+    float bankErr = std::atan2(d.x, std::abs(d.y) < 1e-3f && d.x == 0.0f ? 1.0f : d.y);
+    // A target below: rolling inverted to pull down is not what a pilot does for small dives.
+    if (d.y < 0.0f && off < 0.6f) bankErr = std::atan2(d.x, 0.35f);
+    // Blend by the sideways error only: a target straight above or below the nose is a pull or a
+    // push with the wings level; banking is for turning.
+    const float far = smooth01(k.levelBelow, k.levelBelow * 4.0f, std::abs(yawErr));
+    // Bank limit: steep turns up to maxBank, past it only to reverse towards a target behind.
+    const float bank = -levelErr;
+    const float maxBank = off > 1.6f ? 1.6f : k.maxBank;
+    const float rollErr = std::clamp(bank + glm::mix(levelErr, bankErr, far), -maxBank, maxBank) - bank;
+    c.pitch = std::clamp(k.pitchGain * pitchErr - k.pitchDamping * w.x, -1.0f, 1.0f);
+    // Ease off near the stall (the instructor never pulls it into a stall on its own).
+    c.pitch = std::min(c.pitch, (k.maxAlpha - bodyAlpha) * 8.0f);
+    c.roll = std::clamp(k.rollGain * rollErr - k.rollDamping * -w.z, -1.0f, 1.0f); // body +Z spin = roll left
+    c.yaw = std::clamp(k.yawGain * yawErr * (1.0f - 0.7f * far) + k.yawDamping * -(-w.y), -1.0f, 1.0f);
+    return c;
+}
+
 void Airplane::fixedUpdate(Scene& scene, VoxelObject& object, float dt, const GroundHeightFn& groundHeight) {
     if (object.physicsBody == kInvalidBody || dt <= 0.0f) return;
     auto& ph = scene.physics();
     const BodyHandle body = object.physicsBody;
     updateDamage(scene, object);
 
+    // Stick and rudder: the pilot's, or the mouse-aim instructor's on axes the pilot isn't holding.
+    AirplaneControls in = controls;
+    if (aim) {
+        const glm::vec3 wLocal = glm::inverse(object.rotation) * ph.angularVelocity(object.physicsBody);
+        const glm::vec3 airBody = glm::inverse(object.rotation) * -ph.linearVelocity(object.physicsBody);
+        const float alpha = glm::length(airBody) > 5.0f ? std::atan2(airBody.y, airBody.z) : 0.0f;
+        const AirplaneControls auto_ = steer(object.rotation, wLocal, alpha);
+        if (std::abs(in.pitch) < 0.01f) in.pitch = auto_.pitch;
+        if (std::abs(in.roll) < 0.01f) in.roll = auto_.roll;
+        if (std::abs(in.yaw) < 0.01f) in.yaw = auto_.yaw;
+    }
+    m_inputs = in;
+
     // Control surfaces move at a finite rate; throttle and flaps more slowly.
     const float rate = 4.0f * dt;
-    m_actual.pitch = moveTowards(m_actual.pitch, std::clamp(controls.pitch, -1.0f, 1.0f), rate);
-    m_actual.roll = moveTowards(m_actual.roll, std::clamp(controls.roll, -1.0f, 1.0f), rate);
-    m_actual.yaw = moveTowards(m_actual.yaw, std::clamp(controls.yaw, -1.0f, 1.0f), rate);
+    m_actual.pitch = moveTowards(m_actual.pitch, std::clamp(in.pitch, -1.0f, 1.0f), rate);
+    m_actual.roll = moveTowards(m_actual.roll, std::clamp(in.roll, -1.0f, 1.0f), rate);
+    m_actual.yaw = moveTowards(m_actual.yaw, std::clamp(in.yaw, -1.0f, 1.0f), rate);
     m_actual.throttle = moveTowards(m_actual.throttle, std::clamp(controls.throttle, 0.0f, 1.0f), 0.8f * dt);
     m_actual.flaps = moveTowards(m_actual.flaps, std::clamp(controls.flaps, 0.0f, 1.0f), 0.4f * dt);
     m_actual.brakes = controls.brakes;
