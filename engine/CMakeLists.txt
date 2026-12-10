@@ -20,6 +20,8 @@ add_library(voxel_engine STATIC
     src/vehicles/Airplane.cpp
     src/vehicles/NavLights.cpp
     src/io/VoxFile.cpp
+    src/ui/StrokeFont.cpp
+    src/ui/VectorCanvas.cpp
     src/debug/ImGuiLayer.cpp)
 add_library(Voxel::Engine ALIAS voxel_engine)
 

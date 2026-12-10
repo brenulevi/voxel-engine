@@ -406,7 +406,6 @@ void SandboxApp::airplaneHud() {
         if (m_flyCamera) return; // debug camera: no HUD
         FighterHudInput in;
         in.viewProj = m_camera.projection(window().aspectRatio()) * m_camera.view();
-        in.cameraPosition = m_camera.position;
         in.screen = glm::vec2(window().windowSize());
         in.planeRotation = m_plane->rotation;
         in.telemetry = m_airplane->telemetry();
