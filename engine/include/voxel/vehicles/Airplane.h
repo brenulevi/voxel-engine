@@ -142,7 +142,8 @@ public:
         float maxBank = 1.2f;       // rad (70 deg)
         float yawGain = 2.0f, yawDamping = 0.6f;
         float maxAlpha = 0.19f;     // rad: pulls no harder than this angle of attack (stall is ~0.26)
-        float levelBelow = 0.02f;   // rad off the nose (sideways) where it starts leveling the wings instead of banking
+        float trimRate = 0.5f;      // how fast it learns the stick it needs to hold the nose on the aim (1/s)
+        float bankPerHeading = 2.5f; // bank (rad) per rad of heading error, up to maxBank
     } instructor;
     const AirplaneControls& lastInputs() const { return m_inputs; } // stick and rudder used, after the instructor
     const AirplaneControls& surfaces() const { return m_actual; } // after control surface travel time
@@ -164,7 +165,8 @@ private:
     bool m_hasPrev = false;
     float m_crashCooldown = 0.0f;
     void updateDamage(Scene& scene, VoxelObject& object);
-    AirplaneControls steer(glm::quat rotation, glm::vec3 angularVelocityLocal, float bodyAlpha) const;
+    AirplaneControls steer(glm::quat rotation, glm::vec3 angularVelocityLocal, float bodyAlpha, float dt);
+    float m_pitchTrim = 0.0f, m_yawTrim = 0.0f; // instructor's integral terms: hold the nose exactly on the aim
     AirplaneControls m_inputs;
     uint32_t m_massVersion = 0;      // object content version the mass and health were set for
     size_t m_fullSolidCount = 0;
