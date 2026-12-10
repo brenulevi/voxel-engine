@@ -21,6 +21,46 @@ struct ShadowBlockGpu {
 };
 } // namespace
 
+void CloudSettings::applyWeather(CloudWeather w) {
+    if (w == CloudWeather::Custom) return;
+    enabled = true;
+    stratus.enabled = cumulus.enabled = cirrus.enabled = storm.enabled = false;
+    stratus.density = 0.03f;
+    cumulus.density = 0.06f;
+    shadowStrength = 0.85f;
+    switch (w) {
+    case CloudWeather::Clear:
+        cirrus.enabled = true;
+        cirrus.coverage = 0.35f;
+        break;
+    case CloudWeather::Fair:
+        cumulus.enabled = cirrus.enabled = true;
+        cumulus.coverage = 0.35f;
+        cirrus.coverage = 0.5f;
+        break;
+    case CloudWeather::Cloudy:
+        stratus.enabled = cumulus.enabled = true;
+        stratus.coverage = 0.5f;
+        cumulus.coverage = 0.55f;
+        break;
+    case CloudWeather::Overcast:
+        stratus.enabled = cumulus.enabled = true;
+        stratus.coverage = 0.95f;
+        stratus.density = 0.05f;
+        cumulus.coverage = 0.4f;
+        shadowStrength = 0.95f;
+        break;
+    case CloudWeather::Thunderstorm:
+        storm.enabled = cumulus.enabled = cirrus.enabled = true;
+        storm.coverage = 0.8f;
+        cumulus.coverage = 0.45f;
+        cirrus.coverage = 0.45f;
+        shadowStrength = 0.95f;
+        break;
+    default: break;
+    }
+}
+
 CloudRenderer::CloudRenderer(const std::string& shaderDir)
     : m_genShader(Shader::compute(shaderDir + "/clouds_gen.comp")),
       m_brickShader(Shader::compute(shaderDir + "/clouds_bricks.comp")),
@@ -43,9 +83,9 @@ CloudRenderer::CloudRenderer(const std::string& shaderDir)
     };
     for (int i = 0; i < kCloudLayerCount; ++i) {
         Layer& L = m_layers[i];
-        const glm::ivec3 dims(kGridXZ, kGridY[i], kGridXZ);
+        const glm::ivec3 dims(kGridXZ[i], kGridY[i], kGridXZ[i]);
         make3D(L.density, GL_R8, dims, GL_NEAREST, false);
-        make3D(L.light, GL_RG16F, dims, GL_LINEAR, true);
+        make3D(L.light, GL_RG16F, dims, GL_LINEAR, kTiled[i]);
         make3D(L.bricks, GL_R8, (dims + kBrick - 1) / kBrick, GL_NEAREST, false);
     }
 }
@@ -71,8 +111,9 @@ void CloudRenderer::reloadShaders() {
 
 void CloudRenderer::update(float dt, const CloudSettings& s) {
     for (int i = 0; i < kCloudLayerCount; ++i) {
+        if (!kTiled[i]) continue; // the storm stays where it was put
         const CloudLayerSettings& ls = s.layer(i);
-        const float tile = float(kGridXZ) * ls.voxelSize;
+        const float tile = float(kGridXZ[i]) * ls.voxelSize;
         glm::vec2& w = m_layers[i].windOffset;
         w += s.wind * ls.windScale * dt;
         w.x = std::fmod(w.x, tile);
@@ -81,8 +122,13 @@ void CloudRenderer::update(float dt, const CloudSettings& s) {
 }
 
 glm::vec3 CloudRenderer::layerOrigin(int i, const CloudSettings& s) const {
+    const CloudLayerSettings& ls = s.layer(i);
+    if (!kTiled[i]) {
+        const glm::vec2 c = s.stormCenter - glm::vec2(0.5f * float(kGridXZ[i]) * ls.voxelSize);
+        return {c.x, ls.baseHeight, c.y};
+    }
     const glm::vec2 w = m_layers[i].windOffset;
-    return {w.x, s.layer(i).baseHeight, w.y};
+    return {w.x, ls.baseHeight, w.y};
 }
 
 void CloudRenderer::prepare(const VoxelRenderSettings& lighting, const CloudSettings& s) {
@@ -94,23 +140,22 @@ void CloudRenderer::prepare(const VoxelRenderSettings& lighting, const CloudSett
         const CloudLayerSettings& ls = s.layer(i);
         Layer& L = m_layers[i];
         if (!ls.enabled) continue;
-        const glm::ivec3 dims(kGridXZ, kGridY[i], kGridXZ);
+        const glm::ivec3 dims(kGridXZ[i], kGridY[i], kGridXZ[i]);
         const glm::ivec3 bricks = (dims + kBrick - 1) / kBrick;
         const unsigned seed = unsigned(std::max(ls.seed, 0.0f));
-        const float cb = i == kCloudConvective ? ls.cumulonimbus : 0.0f;
-        if (!L.genValid || ls.coverage != L.genCoverage || float(seed) != L.genSeed || cb != L.genCb) {
+        auto setDims = [&](Shader& sh) { glUniform3i(glGetUniformLocation(sh.id(), "uDims"), dims.x, dims.y, dims.z); };
+        if (!L.genValid || ls.coverage != L.genCoverage || float(seed) != L.genSeed) {
             m_genShader.bind();
             m_genShader.set("uType", i);
-            glUniform3i(glGetUniformLocation(m_genShader.id(), "uDims"), dims.x, dims.y, dims.z);
+            setDims(m_genShader);
             m_genShader.set("uCoverage", ls.coverage);
-            m_genShader.set("uCumulonimbus", cb);
             glUniform1ui(glGetUniformLocation(m_genShader.id(), "uSeed"), seed);
             glBindImageTexture(0, L.density, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_R8);
-            glDispatchCompute(kGridXZ / 8, (dims.y + 3) / 4, kGridXZ / 8);
+            glDispatchCompute((dims.x + 7) / 8, (dims.y + 3) / 4, (dims.z + 7) / 8);
             glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
 
             m_brickShader.bind();
-            glUniform3i(glGetUniformLocation(m_brickShader.id(), "uDims"), dims.x, dims.y, dims.z);
+            setDims(m_brickShader);
             m_brickShader.set("uDensity", 0);
             glBindTextureUnit(0, L.density);
             glBindImageTexture(0, L.bricks, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_R8);
@@ -120,23 +165,23 @@ void CloudRenderer::prepare(const VoxelRenderSettings& lighting, const CloudSett
             L.genValid = true;
             L.genCoverage = ls.coverage;
             L.genSeed = float(seed);
-            L.genCb = cb;
             L.lightValid = false;
         }
         if (!L.lightValid || glm::dot(sun, L.lightSun) < 0.99999f) {
             m_lightShader.bind();
             m_lightShader.set("uSunDir", sun);
-            glUniform3i(glGetUniformLocation(m_lightShader.id(), "uDims"), dims.x, dims.y, dims.z);
+            setDims(m_lightShader);
+            m_lightShader.set("uTiled", kTiled[i] ? 1 : 0);
             m_lightShader.set("uDensity", 0);
             glBindTextureUnit(0, L.density);
             glBindImageTexture(0, L.light, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RG16F);
-            glDispatchCompute(kGridXZ / 8, (dims.y + 3) / 4, kGridXZ / 8);
+            glDispatchCompute((dims.x + 7) / 8, (dims.y + 3) / 4, (dims.z + 7) / 8);
             glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
             L.lightValid = true;
             L.lightSun = sun;
         }
         block.layers[i].originVoxel = glm::vec4(layerOrigin(i, s), ls.voxelSize);
-        block.layers[i].params = glm::vec4(ls.density, float(dims.y), 1.0f, 0.0f);
+        block.layers[i].params = glm::vec4(ls.density, float(dims.y), kTiled[i] ? 1.0f : 2.0f, float(dims.x));
     }
 
     // Cloud shadows for lighting.glsl (zeros = no shadows).
@@ -222,7 +267,7 @@ void CloudRenderer::render(const Camera& camera, float aspect, const VoxelRender
     };
     glBindVertexArray(m_vao);
 
-    // 1. Raymarch at low resolution.
+    // 1. Raymarch at low resolution. Units: 0 scene depth, 1-4 density, 5-8 light, 9-12 bricks.
     glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
     glViewport(0, 0, low.x, low.y);
     glDisable(GL_BLEND);
@@ -234,15 +279,17 @@ void CloudRenderer::render(const Camera& camera, float aspect, const VoxelRender
         const CloudLayerSettings& L = s.layer(i);
         const std::string n = std::to_string(i), idx = "[" + n + "]";
         m_marchShader.set("uDensity" + n, 1 + i);
-        m_marchShader.set("uLight" + n, 4 + i);
-        m_marchShader.set("uBricks" + n, 7 + i);
+        m_marchShader.set("uLight" + n, 5 + i);
+        m_marchShader.set("uBricks" + n, 9 + i);
         glBindTextureUnit(1 + i, m_layers[i].density);
-        glBindTextureUnit(4 + i, m_layers[i].light);
-        glBindTextureUnit(7 + i, m_layers[i].bricks);
+        glBindTextureUnit(5 + i, m_layers[i].light);
+        glBindTextureUnit(9 + i, m_layers[i].bricks);
         m_marchShader.set("uLayerOrigin" + idx, layerOrigin(i, s));
         m_marchShader.set("uLayerVoxel" + idx, L.voxelSize);
         m_marchShader.set("uLayerSigma" + idx, L.density);
         m_marchShader.set("uLayerY" + idx, kGridY[i]);
+        m_marchShader.set("uLayerXZ" + idx, kGridXZ[i]);
+        m_marchShader.set("uLayerTiled" + idx, kTiled[i] ? 1 : 0);
         m_marchShader.set("uLayerOn" + idx, (L.enabled && m_layers[i].genValid) ? 1 : 0);
     }
     m_marchShader.set("uMaxDist", s.maxDistance);

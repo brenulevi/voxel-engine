@@ -119,6 +119,7 @@ voxel::VoxelObject makeCrate(int size) {
 void SandboxApp::onInit() {
     m_voxelRenderer = std::make_unique<voxel::VoxelRenderer>(engineAssetPath("shaders"));
     m_cloudRenderer = std::make_unique<voxel::CloudRenderer>(engineAssetPath("shaders"));
+    m_cloudSettings.applyWeather(m_weather); // the storm sits at the map center (the world origin)
     m_scene = std::make_unique<voxel::Scene>();
 
     m_camera.position = {-6.0f, 5.0f, 14.0f};
@@ -660,8 +661,11 @@ void SandboxApp::readProfileEnv() {
     if (const char* v = env("PROFILE_COARSE_TOGGLE")) { m_profileCoarseToggle = std::atof(v); any = true; }
     if (const char* v = env("PROFILE_COUNT")) { m_renderSettings.countFragments = std::atoi(v) != 0; any = true; }
     if (const char* v = env("PROFILE_CLOUDS")) { m_cloudSettings.enabled = std::atoi(v) != 0; any = true; }
-    if (const char* v = env("PROFILE_CLOUD_COVERAGE")) m_cloudSettings.convective.coverage = float(std::atof(v));
-    if (const char* v = env("PROFILE_CLOUD_CB")) m_cloudSettings.convective.cumulonimbus = float(std::atof(v));
+    if (const char* v = env("PROFILE_WEATHER")) { // Clear, Fair, Cloudy, Overcast, Thunderstorm
+        for (int i = 0; i < int(voxel::CloudWeather::Custom); ++i)
+            if (std::string(v) == voxel::kCloudWeatherNames[i]) m_cloudSettings.applyWeather(m_weather = voxel::CloudWeather(i));
+    }
+    if (const char* v = env("PROFILE_CLOUD_COVERAGE")) m_cloudSettings.cumulus.coverage = float(std::atof(v));
     if (const char* v = env("PROFILE_CLOUD_STRATUS")) m_cloudSettings.stratus.enabled = std::atoi(v) != 0;
     if (const char* v = env("PROFILE_CLOUD_CIRRUS")) m_cloudSettings.cirrus.enabled = std::atoi(v) != 0;
     if (const char* v = env("PROFILE_CLOUD_SHADOWS")) m_cloudSettings.shadows = std::atoi(v) != 0;
@@ -1311,25 +1315,34 @@ void SandboxApp::cloudsUi() {
     ImGui::SameLine();
     ImGui::SetNextItemWidth(150.0f);
     ImGui::SliderFloat("Shadow strength", &c.shadowStrength, 0.0f, 1.0f);
-    static const char* kNames[] = {"Stratus (low sheet)", "Cumulus + cumulonimbus", "Cirrus (high streaks)"};
+    int weather = int(m_weather);
+    if (ImGui::Combo("Weather", &weather, voxel::kCloudWeatherNames, IM_ARRAYSIZE(voxel::kCloudWeatherNames))) {
+        m_weather = voxel::CloudWeather(weather);
+        c.applyWeather(m_weather);
+    }
+    static const char* kNames[] = {"Stratus (low sheet)", "Cumulus", "Cirrus (high streaks)", "Storm (one cumulonimbus)"};
+    bool edited = false;
     for (int i = 0; i < voxel::kCloudLayerCount; ++i) {
         voxel::CloudLayerSettings& L = c.layer(i);
         ImGui::PushID(i);
-        ImGui::Checkbox("##on", &L.enabled);
+        edited |= ImGui::Checkbox("##on", &L.enabled);
         ImGui::SameLine();
         if (ImGui::TreeNode(kNames[i])) {
-            ImGui::SliderFloat("Coverage", &L.coverage, 0.0f, 1.0f);
-            if (i == voxel::kCloudConvective) ImGui::SliderFloat("Cumulonimbus", &L.cumulonimbus, 0.0f, 1.0f);
-            ImGui::SliderFloat("Density", &L.density, 0.0005f, 0.2f, "%.4f", ImGuiSliderFlags_Logarithmic);
-            ImGui::SliderFloat("Base (m)", &L.baseHeight, 100.0f, 12000.0f, "%.0f");
-            ImGui::SliderFloat("Voxel (m)", &L.voxelSize, 5.0f, 150.0f, "%.1f");
-            ImGui::SliderFloat("Wind scale", &L.windScale, 0.0f, 5.0f);
-            ImGui::SliderFloat("Seed", &L.seed, 0.0f, 100.0f, "%.0f");
-            ImGui::Text("%d voxels thick = %.0f m", voxel::CloudRenderer::kGridY[i], voxel::CloudRenderer::kGridY[i] * L.voxelSize);
+            edited |= ImGui::SliderFloat(i == voxel::kCloudStorm ? "Size" : "Coverage", &L.coverage, 0.0f, 1.0f);
+            if (i == voxel::kCloudStorm) edited |= ImGui::DragFloat2("Center x, z (m)", &c.stormCenter.x, 10.0f);
+            edited |= ImGui::SliderFloat("Density", &L.density, 0.0005f, 0.2f, "%.4f", ImGuiSliderFlags_Logarithmic);
+            edited |= ImGui::SliderFloat("Base (m)", &L.baseHeight, 100.0f, 12000.0f, "%.0f");
+            edited |= ImGui::SliderFloat("Voxel (m)", &L.voxelSize, 5.0f, 150.0f, "%.1f");
+            if (i != voxel::kCloudStorm) edited |= ImGui::SliderFloat("Wind scale", &L.windScale, 0.0f, 5.0f);
+            edited |= ImGui::SliderFloat("Seed", &L.seed, 0.0f, 100.0f, "%.0f");
+            const int w = voxel::CloudRenderer::kGridXZ[i], h = voxel::CloudRenderer::kGridY[i];
+            ImGui::Text("%d x %d x %d voxels = %.1f km wide%s, %.0f m thick", w, h, w, w * L.voxelSize / 1000.0f,
+                        voxel::CloudRenderer::kTiled[i] ? " (repeats)" : "", h * L.voxelSize);
             ImGui::TreePop();
         }
         ImGui::PopID();
     }
+    if (edited) m_weather = voxel::CloudWeather::Custom;
     ImGui::SliderFloat2("Wind (m/s)", &c.wind.x, -50.0f, 50.0f, "%.1f");
     ImGui::SliderFloat("Cloud ambient", &c.ambient, 0.0f, 3.0f);
     ImGui::SliderFloat("Silver lining", &c.silverLining, 0.0f, 1.0f);

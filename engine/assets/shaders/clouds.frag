@@ -9,16 +9,18 @@ in vec2 vNdc;
 #include "lighting.glsl"
 #include "clouds_common.glsl"
 
-const int kLayers = 3;
+const int kLayers = 4;
 uniform sampler2D uSceneDepth; // reversed Z
-// Per layer: density (r8, texelFetch), light (rg16f, linear, repeat in x/z), bricks (r8, texelFetch).
-uniform sampler3D uDensity0, uDensity1, uDensity2;
-uniform sampler3D uLight0, uLight1, uLight2;
-uniform sampler3D uBricks0, uBricks1, uBricks2;
+// Per layer: density (r8, texelFetch), light (rg16f, linear; repeats in x/z for tiled layers), bricks (r8).
+uniform sampler3D uDensity0, uDensity1, uDensity2, uDensity3;
+uniform sampler3D uLight0, uLight1, uLight2, uLight3;
+uniform sampler3D uBricks0, uBricks1, uBricks2, uBricks3;
 uniform vec3 uLayerOrigin[kLayers]; // world position of the grid's (0, 0, 0) corner
 uniform float uLayerVoxel[kLayers];
 uniform float uLayerSigma[kLayers]; // extinction per meter in a full voxel
 uniform int uLayerY[kLayers];       // grid height in voxels
+uniform int uLayerXZ[kLayers];      // grid width in voxels
+uniform int uLayerTiled[kLayers];   // 1 = repeats in x/z, 0 = one box (the storm)
 uniform int uLayerOn[kLayers];
 uniform mat4 uInvViewProj; // camera-relative: view without the translation, so rays stay precise far from the origin
 uniform float uMaxDist;
@@ -33,21 +35,24 @@ float fetchDensity(int l, ivec3 c) {
     switch (l) {
     case 0: return texelFetch(uDensity0, c, 0).r;
     case 1: return texelFetch(uDensity1, c, 0).r;
-    default: return texelFetch(uDensity2, c, 0).r;
+    case 2: return texelFetch(uDensity2, c, 0).r;
+    default: return texelFetch(uDensity3, c, 0).r;
     }
 }
 float fetchBrick(int l, ivec3 b) {
     switch (l) {
     case 0: return texelFetch(uBricks0, b, 0).r;
     case 1: return texelFetch(uBricks1, b, 0).r;
-    default: return texelFetch(uBricks2, b, 0).r;
+    case 2: return texelFetch(uBricks2, b, 0).r;
+    default: return texelFetch(uBricks3, b, 0).r;
     }
 }
 vec2 sampleLight(int l, vec3 uvw) {
     switch (l) {
     case 0: return textureLod(uLight0, uvw, 0.0).rg;
     case 1: return textureLod(uLight1, uvw, 0.0).rg;
-    default: return textureLod(uLight2, uvw, 0.0).rg;
+    case 2: return textureLod(uLight2, uvw, 0.0).rg;
+    default: return textureLod(uLight3, uvw, 0.0).rg;
     }
 }
 
@@ -56,13 +61,19 @@ float hg(float c, float g) { // Henyey-Greenstein, normalized so isotropic = 1
     return (1.0 - g2) / pow(1.0 + g2 - 2.0 * g * c, 1.5);
 }
 
-// Ray against the layer's slab, clipped to [0, tMax]. Returns (enter, exit); enter >= exit = missed.
+// Ray against the layer's slab (or box, for an untiled layer), clipped to [0, tMax].
+// Returns (enter, exit); enter >= exit = missed.
 vec2 slab(int l, vec3 ro, vec3 rd, float tMax) {
-    float y0 = uLayerOrigin[l].y, y1 = y0 + float(uLayerY[l]) * uLayerVoxel[l];
     if (uLayerOn[l] == 0) return vec2(1.0, 0.0);
-    if (abs(rd.y) < 1e-6) return (ro.y < y0 || ro.y > y1) ? vec2(1.0, 0.0) : vec2(0.0, tMax);
-    float a = (y0 - ro.y) / rd.y, b = (y1 - ro.y) / rd.y;
-    return vec2(max(min(a, b), 0.0), min(max(a, b), tMax));
+    vec3 lo = uLayerOrigin[l];
+    vec3 hi = lo + vec3(uLayerXZ[l], uLayerY[l], uLayerXZ[l]) * uLayerVoxel[l];
+    if (uLayerTiled[l] != 0) { lo.xz = vec2(-1e30); hi.xz = vec2(1e30); }
+    vec3 inv = 1.0 / mix(rd, vec3(1e-8), equal(rd, vec3(0.0)));
+    vec3 a = (lo - ro) * inv, b = (hi - ro) * inv;
+    vec3 tmin = min(a, b), tmax = max(a, b);
+    float enter = max(max(tmin.x, tmin.y), max(tmin.z, 0.0));
+    float exit = min(min(tmax.x, tmax.y), min(tmax.z, tMax));
+    return vec2(enter, exit);
 }
 
 vec3 gSunDir;
@@ -74,7 +85,9 @@ void marchLayer(int l, vec3 ro, vec3 rd, vec2 span, inout float T, inout vec3 li
     float vs = uLayerVoxel[l];
     float sigmaL = uLayerSigma[l];
     int ny = uLayerY[l];
-    vec3 dims = vec3(kCloudXZ, ny, kCloudXZ);
+    int nxz = uLayerXZ[l];
+    bool tiled = uLayerTiled[l] != 0;
+    vec3 dims = vec3(nxz, ny, nxz);
     float tB = span.y;
     ivec3 stepDir = ivec3(sign(rd));
     vec3 rdSafe = mix(rd, vec3(1e-8), equal(rd, vec3(0.0)));
@@ -98,7 +111,8 @@ void marchLayer(int l, vec3 ro, vec3 rd, vec2 span, inout float T, inout vec3 li
             tNext = mix(tNext, vec3(1e30), equal(stepDir, ivec3(0)));
             setup = false;
         }
-        ivec3 wc = wrapCell(cell);
+        if (!tiled && (cell.x < 0 || cell.z < 0 || cell.x >= nxz || cell.z >= nxz)) break;
+        ivec3 wc = tiled ? wrapCell(cell) : cell;
         if (fetchBrick(l, wc / kCloudBrick) == 0.0) {
             // Empty brick: jump to where the ray leaves it.
             ivec3 bmin = (cell >> 3) << 3; // floor to the brick (arithmetic shift floors negatives)
@@ -129,14 +143,14 @@ void marchLayer(int l, vec3 ro, vec3 rd, vec2 span, inout float T, inout vec3 li
             // Sunlight with a cheap multiple-scattering approximation (3 octaves, each one
             // less extinct and less directional).
             float sunT = exp(-tauSun) * gPhase + 0.6 * exp(-tauSun * 0.25) * mix(1.0, gPhase, 0.3)
-                       + 0.35 * exp(-tauSun * 0.06);
+                       + 0.25 * exp(-tauSun * 0.12);
             float face = 1.0, faceUp = 1.0;
             if (uFaceShading != 0 && prevEmpty && lastAxis >= 0) {
                 // The ray came in through a voxel face: light it like a surface so the blocks read.
                 vec3 n = vec3(0.0);
                 n[lastAxis] = -float(stepDir[lastAxis]);
-                face = mix(0.55, 1.25, clamp(dot(n, gSunDir) * 0.5 + 0.5, 0.0, 1.0));
-                faceUp = 0.85 + 0.25 * n.y;
+                face = mix(0.7, 1.2, clamp(dot(n, gSunDir) * 0.5 + 0.5, 0.0, 1.0));
+                faceUp = 0.92 + 0.1 * n.y;
             }
             vec3 amb = mix(gAmbBottom, gAmbTop, clamp(gm.y / float(ny), 0.0, 1.0)) * mix(0.35, 1.0, exp(-tauUp * 0.1)) * faceUp;
             vec3 S = uSunColor * sunT * face + amb * uAmbient;

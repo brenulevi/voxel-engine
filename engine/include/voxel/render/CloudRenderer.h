@@ -8,31 +8,38 @@ namespace voxel {
 class Camera;
 struct VoxelRenderSettings;
 
-// One layer of voxel clouds: a grid of big voxels (kGridXZ x gridY x kGridXZ cells of `voxelSize`
-// meters) that repeats forever in x and z and drifts with the wind.
+// One layer of voxel clouds: a grid of big voxels (gridXZ x gridY x gridXZ cells of `voxelSize`
+// meters). Sky layers repeat forever in x and z and drift with the wind; the storm is one cloud.
 struct CloudLayerSettings {
     bool enabled = true;
     float baseHeight = 900.0f; // bottom of the layer (m)
     float voxelSize = 40.0f;   // edge of one cloud voxel (m)
-    float coverage = 0.45f;    // 0 = clear, 1 = overcast
+    float coverage = 0.45f;    // 0 = clear, 1 = overcast (storm: 0..1 = small..big tower)
     float density = 0.05f;     // extinction per meter inside a full voxel
     float seed = 0.0f;
-    float cumulonimbus = 0.0f; // convective layer only: chance of a storm tower in each 64-voxel cell
     float windScale = 1.0f;    // multiplies CloudSettings::wind (high clouds move faster)
 };
 
-// The cloud layers, low to high. They shouldn't overlap in height.
-enum CloudLayer { kCloudStratus, kCloudConvective, kCloudCirrus, kCloudLayerCount };
+// The cloud layers. Stratus, cumulus and cirrus are repeating sky layers, low to high; the storm is a
+// single cumulonimbus at CloudSettings::stormCenter (it may cross the others in height).
+enum CloudLayer { kCloudStratus, kCloudCumulus, kCloudCirrus, kCloudStorm, kCloudLayerCount };
+
+// Predefined weather: a full set of cloud layers (see applyWeather).
+enum class CloudWeather { Clear, Fair, Cloudy, Overcast, Thunderstorm, Custom };
+inline constexpr const char* kCloudWeatherNames[] = {"Clear", "Fair", "Cloudy", "Overcast", "Thunderstorm", "Custom"};
 
 struct CloudSettings {
     bool enabled = true;
     // Heights are kept low enough for the trainer (about 5 m/s climb) to reach and fly through.
-    // Stratus: a flat, low grey sheet with holes (overcast days).
-    CloudLayerSettings stratus{false, 250.0f, 40.0f, 0.6f, 0.03f, 0.0f, 0.0f, 0.8f};
-    // Convective: cumulus puffs, plus cumulonimbus towers (dark bases, anvil tops) up to ~6 km.
-    CloudLayerSettings convective{true, 400.0f, 60.0f, 0.45f, 0.04f, 0.0f, 0.06f, 1.0f};
+    // Stratus: a flat, low grey sheet with holes.
+    CloudLayerSettings stratus{false, 250.0f, 40.0f, 0.6f, 0.03f, 0.0f, 0.8f};
+    // Cumulus: fair-weather puffs.
+    CloudLayerSettings cumulus{true, 400.0f, 40.0f, 0.4f, 0.06f, 0.0f, 1.0f};
     // Cirrus: thin, wispy streaks high up.
-    CloudLayerSettings cirrus{true, 3000.0f, 60.0f, 0.5f, 0.004f, 0.0f, 0.0f, 2.5f};
+    CloudLayerSettings cirrus{true, 3000.0f, 60.0f, 0.5f, 0.004f, 0.0f, 2.5f};
+    // Storm: one cumulonimbus (towering, dark base, anvil top) up to ~5 km. It stays put.
+    CloudLayerSettings storm{false, 400.0f, 60.0f, 0.7f, 0.04f, 0.0f, 0.0f};
+    glm::vec2 stormCenter{0.0f}; // world x, z
 
     glm::vec2 wind{10.0f, 4.0f};  // m/s in x, z
     float maxDistance = 40000.0f; // clouds fade out towards this distance (m)
@@ -43,8 +50,13 @@ struct CloudSettings {
     bool shadows = true;          // clouds shade the sunlight on everything below them
     float shadowStrength = 0.85f; // 1 = thick clouds block all direct sun
 
-    CloudLayerSettings& layer(int i) { return i == kCloudStratus ? stratus : i == kCloudConvective ? convective : cirrus; }
+    CloudLayerSettings& layer(int i) {
+        return i == kCloudStratus ? stratus : i == kCloudCumulus ? cumulus : i == kCloudCirrus ? cirrus : storm;
+    }
     const CloudLayerSettings& layer(int i) const { return const_cast<CloudSettings*>(this)->layer(i); }
+
+    // Sets the layers for a weather. Keeps wind, quality settings and stormCenter. Custom changes nothing.
+    void applyWeather(CloudWeather weather);
 };
 
 // Draws the cloud layers over the frame the VoxelRenderer just composited. Per layer: generates the
@@ -52,12 +64,13 @@ struct CloudSettings {
 // (compute, only when the sun or the clouds change), then one raymarch at low resolution against
 // the scene depth, upsampled depth-aware and blended over the current framebuffer.
 //
-// Cloud shadows: prepare() binds uniform block 5 and textures 24..26, which lighting.glsl reads in
+// Cloud shadows: prepare() binds uniform block 5 and textures 24..27, which lighting.glsl reads in
 // sunShadow(), so call it every frame before VoxelRenderer::render.
 class CloudRenderer {
 public:
-    static constexpr int kGridXZ = 256;
-    static constexpr int kGridY[kCloudLayerCount] = {6, 80, 3}; // must match the generator's layouts
+    static constexpr int kGridXZ[kCloudLayerCount] = {256, 256, 256, 128};
+    static constexpr int kGridY[kCloudLayerCount] = {6, 16, 3, 80}; // must match the generator's layouts
+    static constexpr bool kTiled[kCloudLayerCount] = {true, true, true, false};
     static constexpr int kShadowBlockBinding = 5;
     static constexpr int kShadowTextureUnit = 24;
 
@@ -87,7 +100,7 @@ private:
     struct Layer {
         unsigned density = 0, light = 0, bricks = 0; // R8, RG16F (sun, up optical depth), R8 (max density per 8^3)
         bool genValid = false, lightValid = false;
-        float genCoverage = -1.0f, genSeed = -1.0f, genCb = -1.0f;
+        float genCoverage = -1.0f, genSeed = -1.0f;
         glm::vec3 lightSun{0.0f};
         glm::vec2 windOffset{0.0f}; // meters, wrapped to one tile
     };
