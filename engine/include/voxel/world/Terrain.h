@@ -46,7 +46,8 @@ struct TerrainSettings {
     int maxLodGenerating = 8;     // background threads generating far tiles at once
 };
 
-// Turns a TerrainMap into voxels. Thread-safe (reads the map under its read lock).
+// Turns a TerrainMap into voxels, with the materials its TerrainStyle picks. Thread-safe (reads the
+// map under its read lock).
 class TerrainGenerator {
 public:
     TerrainGenerator(const TerrainSettings& settings, const TerrainMap& map);
@@ -64,16 +65,10 @@ public:
     // voxels. Heights come from the map; where `damage` overlaps, each big voxel is solid if most
     // of the small voxels inside it still are.
     VoxelObject generateLod(int level, glm::ivec2 coord, const std::vector<Damage>& damage) const;
-    static Palette palette();
-
-    // Palette indices.
-    enum : uint8_t { Grass = 1, Dirt, Stone, Sand, Snow, Bedrock, GrassDark, Asphalt, Marking };
 
 private:
-    uint8_t surfaceKind(float x, float z, float h, float slope) const;
     const TerrainSettings& m_s;
     const TerrainMap& m_map;
-    Noise2D m_variation;
 };
 
 // Streams a TerrainMap around the camera.

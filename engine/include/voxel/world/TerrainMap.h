@@ -1,5 +1,7 @@
 #pragma once
-#include "voxel/world/Noise.h"
+#include "voxel/world/TerrainStyle.h"
+#include <functional>
+#include <memory>
 #include <atomic>
 #include <cstdint>
 #include <glm/glm.hpp>
@@ -11,36 +13,9 @@
 
 namespace voxel {
 
-// Settings for generating a map's heights from noise. Saved in the .terrain file, so a map can
-// be regenerated or extended later. `detailHeight` is never baked: it adds fine bumps between
-// heightmap samples when voxels are built, so slopes aren't glassy smooth at 10 cm.
-struct TerrainNoiseParams {
-    uint32_t seed = 53;
-    float baseHeight = 4.0f;
-    float warp = 60.0f;              // domain warp distance (m); bends features so they look natural
-    float continentalScale = 900.0f; // wavelength of broad lowlands/highlands (m)
-    float continentalHeight = 14.0f;
-    float hillScale = 200.0f;
-    float hillHeight = 14.0f;
-    float bumpScale = 45.0f;
-    float bumpHeight = 2.5f;
-    float mountainScale = 420.0f;
-    float mountainHeight = 90.0f;
-    float mountainStart = 0.1f;      // continental level where mountains begin ...
-    float mountainFull = 0.6f;       // ... and reach full height
-    float flatRadius = 0.0f;         // flat at height 0 within this distance of the map center (m)
-    float flatBlend = 40.0f;
-    float detailScale = 6.0f;
-    float detailHeight = 0.3f;
-};
-
-// What the top of the ground is made of. Auto picks from height and slope (grass, stone on
-// cliffs, snow up high, sand in basins); the others are painted by hand. Runway (asphalt) and
-// RunwayMark (its white paint) are laid by TerrainMap::buildRunway and get no detail bumps.
-enum class TerrainPaint : uint8_t { Auto = 0, Grass, Dirt, Stone, Sand, Snow, Runway, RunwayMark, Count };
-const char* terrainPaintName(TerrainPaint p);
-
-// A finite terrain map: a heightmap (one sample every `cellSize` meters) plus a paint layer.
+// A finite terrain map: a heightmap (one sample every `cellSize` meters) plus a paint layer (one
+// byte per sample; what the values mean is up to the game, e.g. grass / rock / runway, with 0
+// usually "pick from height and slope"). How it looks comes from its TerrainStyle (the game's).
 // The map is centered on the world origin. This is the authored data a game ships in .terrain
 // files; Terrain turns it into voxels and meshes around the camera.
 //
@@ -63,11 +38,16 @@ public:
     float cellSize() const { return m_cell; }
     bool contains(float x, float z) const;
 
-    // Ground height at a world position: heightmap (bilinear) + fine detail noise.
+    // Ground height at a world position: heightmap (bilinear) + the style's fine detail.
     // Outside the map it continues the edge value. Caller holds readLock() if edits may run.
     float height(float x, float z) const;
-    float baseHeight(float x, float z) const; // without the detail noise
-    TerrainPaint paint(float x, float z) const;
+    float baseHeight(float x, float z) const; // without the detail
+    uint8_t paint(float x, float z) const;
+
+    // The game's look for this map (palette, column materials, fine detail). Set it before the map
+    // is streamed (Terrain reads it from worker threads); null = the plain default style.
+    void setStyle(std::shared_ptr<const TerrainStyle> style) { m_style = std::move(style); }
+    const TerrainStyle& style() const;
 
     std::shared_lock<std::shared_mutex> readLock() const { return std::shared_lock(m_mutex); }
 
@@ -75,10 +55,13 @@ public:
     std::optional<glm::vec3> raycast(glm::vec3 origin, glm::vec3 dir, float maxDistance) const;
 
     // --- Generation and editing ------------------------------------------------
-    const TerrainNoiseParams& noise() const { return m_noise; }
-    // Replaces every height with noise (hand edits are lost); clears paint. Uses all CPU cores.
-    // Big maps take seconds: run it on a worker thread and read `progress` (0..1) for a bar.
-    void generate(const TerrainNoiseParams& params, std::atomic<float>* progress = nullptr);
+    // Replaces every height with heightAt(world x, z) (hand edits are lost) and clears paint. Rows run
+    // on all CPU cores, so heightAt must be thread-safe. Big maps take seconds: run it on a worker
+    // thread and read `progress` (0..1) for a bar.
+    void generate(const std::function<float(glm::vec2)>& heightAt, std::atomic<float>* progress = nullptr);
+    // Game data saved with the map (e.g. the generator settings it was made with), up to 4 KB.
+    const std::vector<uint8_t>& userData() const { return m_userData; }
+    void setUserData(std::vector<uint8_t> data) { m_userData = std::move(data); }
 
     static constexpr float kHeightStep = 1.0f / 32.0f;
     static constexpr float kMinHeight = -32768.0f * kHeightStep;
@@ -94,19 +77,14 @@ public:
         float radius = 4.0f;      // m
         float strength = 2.0f;    // m/s for raise/lower; 0..1 per step for smooth/flatten
         float targetHeight = 0.0f; // flatten
-        TerrainPaint paint = TerrainPaint::Grass;
+        uint8_t paint = 1;        // paint brush value
     };
     // Applies one step of a brush (call every frame while the mouse is held, with that frame's dt).
     void applyBrush(const BrushStroke& stroke, float dt);
 
-    // Flattens and paints an axis-aligned runway: from `start` (world x, z) `length` meters along
-    // +X or +Z (alongX) or the negative axis (length < 0), `width` wide, level at `height`. The
-    // ground blends back to the old heights over `shoulder` meters around it.
-    struct Runway { glm::vec2 start{0.0f}; float length = 800.0f, width = 24.0f, height = 0.0f; bool alongX = true; };
-    void buildRunway(const Runway& r, float shoulder = 40.0f);
-    // A spot for a runway of this length near `around` (world x, z): the axis-aligned strip whose
-    // centerline is flattest, starting `minDistance` away. Height is the strip's mean ground height.
-    Runway findRunwaySite(glm::vec2 around, float length, float width, float minDistance) const;
+    // Edits every sample of the cells covering [min, max] (world x, z): `edit` gets the sample's
+    // position and may change its height and paint. Takes the write lock and marks the area dirty.
+    void editRegion(glm::vec2 min, glm::vec2 max, const std::function<void(glm::vec2 position, float& height, uint8_t& paint)>& edit);
 
     // Areas changed since the last call, in world x/z (min, max). Consumed by Terrain.
     struct Rect { glm::vec2 min, max; };
@@ -123,7 +101,6 @@ public:
     TerrainMap& operator=(TerrainMap&& o) noexcept;
 
 private:
-    float noiseHeight(const Noise2D& n, glm::vec2 p) const;
     float sample(int i, int k) const { return decode(m_heights[size_t(k) * size_t(m_samples.x) + size_t(i)]); }
     static float decode(uint16_t q) { return (float(q) - 32768.0f) * kHeightStep; }
     static uint16_t encode(float h) { return uint16_t(glm::clamp(std::round(h / kHeightStep) + 32768.0f, 0.0f, 65535.0f)); }
@@ -136,8 +113,8 @@ private:
     float m_cell;
     std::vector<uint16_t> m_heights;
     std::vector<uint8_t> m_paint;
-    TerrainNoiseParams m_noise;
-    Noise2D m_detail;
+    std::vector<uint8_t> m_userData;
+    std::shared_ptr<const TerrainStyle> m_style;
     std::vector<Rect> m_dirty;
     uint64_t m_revision = 0;
     mutable std::shared_mutex m_mutex;

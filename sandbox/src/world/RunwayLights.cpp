@@ -3,13 +3,13 @@
 
 namespace game {
 
-void RunwayLights::build(const TerrainMap::Runway& r, const GroundHeightFn& groundHeight) {
+void RunwayLights::build(const Runway& r, const GroundHeightFn& groundHeight) {
     m_static.clear();
     m_pointLights.clear();
     m_rabbit[0].clear();
     m_rabbit[1].clear();
 
-    // Runway space: u along the strip from r.start, v across it (same as TerrainMap::buildRunway).
+    // Runway space: u along the strip from r.start, v across it (same as buildRunway).
     const glm::vec2 dir = r.alongX ? glm::vec2(r.length < 0 ? -1.0f : 1.0f, 0.0f) : glm::vec2(0.0f, r.length < 0 ? -1.0f : 1.0f);
     const glm::vec2 side(-dir.y, dir.x);
     const float len = std::abs(r.length), hw = r.width * 0.5f;

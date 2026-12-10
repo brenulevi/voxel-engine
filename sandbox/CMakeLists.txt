@@ -5,6 +5,7 @@ add_library(game STATIC
     src/vehicles/NavLights.cpp
     src/world/RunwayLights.cpp
     src/world/Weather.cpp
+    src/world/NaturalTerrain.cpp
     src/MouseAimPilot.cpp)
 target_include_directories(game PUBLIC src)
 target_link_libraries(game PUBLIC Voxel::Engine)

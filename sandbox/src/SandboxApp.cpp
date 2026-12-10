@@ -143,10 +143,10 @@ void SandboxApp::newMap() {
     m_mapJobStart = std::chrono::steady_clock::now();
     const glm::vec2 size{float(m_mapSize)};
     const float cell = m_mapCell;
-    const voxel::TerrainNoiseParams params = m_noiseParams;
+    const game::TerrainNoiseParams params = m_noiseParams;
     m_mapJob = std::async(std::launch::async, [this, size, cell, params]() -> std::optional<voxel::TerrainMap> {
         voxel::TerrainMap map(size, cell);
-        map.generate(params, &m_mapProgress);
+        game::generateNaturalTerrain(map, params, &m_mapProgress);
         return map;
     });
 }
@@ -156,7 +156,11 @@ void SandboxApp::loadMap(const std::string& path) {
     m_mapProgress = 0.0f;
     m_mapJobName = "Loading " + path;
     m_mapJobStart = std::chrono::steady_clock::now();
-    m_mapJob = std::async(std::launch::async, [this, path] { return voxel::TerrainMap::load(path, &m_mapProgress); });
+    m_mapJob = std::async(std::launch::async, [this, path] {
+        auto map = voxel::TerrainMap::load(path, &m_mapProgress);
+        if (map) game::applyNaturalStyle(*map); // the look and settings are the game's
+        return map;
+    });
 }
 
 void SandboxApp::pollMapJob() {
@@ -169,11 +173,11 @@ void SandboxApp::pollMapJob() {
         return;
     }
     m_map = std::make_shared<voxel::TerrainMap>(std::move(*result));
-    m_noiseParams = m_map->noise();
+    m_noiseParams = game::applyNaturalStyle(*m_map);
     m_mapStatus = m_mapJobName + ": done in " + std::to_string(ms) + " ms";
     // An airfield near the start area: the flattest axis-aligned strip around, leveled and painted.
-    m_runway = m_map->findRunwaySite({0.0f, 0.0f}, 900.0f, 24.0f, 70.0f);
-    m_map->buildRunway(*m_runway);
+    m_runway = game::findRunwaySite(*m_map, {0.0f, 0.0f}, 900.0f, 24.0f, 70.0f);
+    game::buildRunway(*m_map, *m_runway);
     m_runwayLights.build(*m_runway, [this](float x, float z) { return m_map->height(x, z); });
     voxel::log::info("Runway at (", m_runway->start.x, ", ", m_runway->start.y, "), ", m_runway->length, " m along ",
                      m_runway->alongX ? "X" : "Z", ", height ", m_runway->height);
@@ -669,7 +673,7 @@ void SandboxApp::updateBrush(float dt) {
     stroke.radius = m_brushRadius;
     stroke.strength = m_brushStrength;
     stroke.targetHeight = m_flattenHeight;
-    stroke.paint = voxel::TerrainPaint(m_brushPaint);
+    stroke.paint = uint8_t(m_brushPaint);
     m_map->applyBrush(stroke, dt);
 }
 
@@ -712,9 +716,9 @@ void SandboxApp::terrainEditorUI() {
         ImGui::SliderFloat(m_brushMode <= 2 ? "Brush strength (m/s)" : "Brush strength", &m_brushStrength, 0.1f, 20.0f,
                            "%.1f", ImGuiSliderFlags_Logarithmic);
         if (m_brushMode == 5) {
-            const char* names[int(voxel::TerrainPaint::Count)];
-            for (int i = 0; i < int(voxel::TerrainPaint::Count); ++i) names[i] = voxel::terrainPaintName(voxel::TerrainPaint(i));
-            ImGui::Combo("Paint", &m_brushPaint, names, int(voxel::TerrainPaint::Count));
+            const char* names[int(game::TerrainPaint::Count)];
+            for (int i = 0; i < int(game::TerrainPaint::Count); ++i) names[i] = game::terrainPaintName(game::TerrainPaint(i));
+            ImGui::Combo("Paint", &m_brushPaint, names, int(game::TerrainPaint::Count));
         }
         ImGui::TextDisabled("Hold left mouse on the ground. Flatten levels to where you clicked.");
     }

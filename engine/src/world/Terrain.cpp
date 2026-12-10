@@ -11,40 +11,7 @@ namespace voxel {
 
 // --- Generator -----------------------------------------------------------------
 
-TerrainGenerator::TerrainGenerator(const TerrainSettings& s, const TerrainMap& map)
-    : m_s(s), m_map(map), m_variation(7919u) {}
-
-Palette TerrainGenerator::palette() {
-    Palette p;
-    p.set(Grass,     {86, 128, 50, 255},   Material::Dirt);
-    p.set(GrassDark, {76, 117, 45, 255},   Material::Dirt);
-    p.set(Dirt,      {112, 84, 58, 255},   Material::Dirt);
-    p.set(Stone,     {122, 120, 114, 255}, Material::Stone);
-    p.set(Sand,      {196, 180, 130, 255}, Material::Dirt);
-    p.set(Snow,      {236, 239, 243, 255}, Material::Dirt);
-    p.set(Bedrock,   {42, 40, 38, 255},    Material::Bedrock);
-    p.set(Asphalt,   {58, 60, 62, 255},    Material::Stone);
-    p.set(Marking,   {226, 226, 220, 255}, Material::Stone);
-    return p;
-}
-
-uint8_t TerrainGenerator::surfaceKind(float x, float z, float h, float slope) const {
-    switch (m_map.paint(x, z)) {
-        case TerrainPaint::Grass: return m_variation.fbm({x / 7.0f, z / 7.0f}, 2) > 0.1f ? GrassDark : Grass;
-        case TerrainPaint::Dirt: return Dirt;
-        case TerrainPaint::Stone: return Stone;
-        case TerrainPaint::Sand: return Sand;
-        case TerrainPaint::Snow: return Snow;
-        case TerrainPaint::Runway: return Asphalt;
-        case TerrainPaint::RunwayMark: return Marking;
-        default: break; // Auto
-    }
-    if (slope > 1.1f) return Stone;                 // cliffs
-    if (h > 45.0f + m_variation.perlin({x / 40.0f, z / 40.0f}) * 6.0f) return slope < 0.8f ? Snow : Stone;
-    if (h > 34.0f && slope > 0.6f) return Stone;    // rocky high ground
-    if (h < -3.0f) return Sand;                     // low basins
-    return m_variation.fbm({x / 7.0f, z / 7.0f}, 2) > 0.1f ? GrassDark : Grass;
-}
+TerrainGenerator::TerrainGenerator(const TerrainSettings& s, const TerrainMap& map) : m_s(s), m_map(map) {}
 
 VoxelObject TerrainGenerator::generateTile(glm::ivec2 tile) const {
     auto lock = m_map.readLock();
@@ -77,27 +44,25 @@ VoxelObject TerrainGenerator::generateTile(glm::ivec2 tile) const {
     const int base = minTop - skin - 1; // row 0 of the tile; it's bedrock
     const glm::ivec3 dims(T, maxTop - base, T);
 
-    std::vector<uint8_t> voxels(size_t(dims.x) * dims.y * dims.z, 0);
+    const TerrainStyle& style = m_map.style();
+    std::vector<uint8_t> voxels(size_t(dims.x) * dims.y * dims.z, 0), column(size_t(dims.y));
     for (int k = 0; k < T; ++k)
         for (int i = 0; i < T; ++i) {
             if (top[size_t(k) * T + i] == kNone) continue;
             const float h = H(i, k);
             const float slope = std::max(std::abs(H(i + 1, k) - H(i - 1, k)), std::abs(H(i, k + 1) - H(i, k - 1))) / (2.0f * vs);
-            const uint8_t surf = surfaceKind(colX(i), colZ(k), h, slope);
-            const uint8_t under = (surf == Sand) ? Sand : (surf == Stone || surf == Snow || surf >= Asphalt) ? Stone : Dirt;
             const int rows = top[size_t(k) * T + i] - base;
+            style.fillColumn({colX(i), colZ(k), h, slope, m_map.paint(colX(i), colZ(k)), 0, vs}, column.data(), rows);
             for (int y = 0; y < rows; ++y) {
                 const int depth = rows - 1 - y; // 0 = surface voxel
-                uint8_t v = depth == 0 ? surf : depth < 5 ? under : uint8_t(Stone);
-                if (surf == Snow && depth == 1) v = Snow;
-                if (y == 0) v = Bedrock;
+                const uint8_t v = y == 0 ? style.bedrock() : column[size_t(depth)];
                 voxels[size_t(i) + size_t(T) * (size_t(y) + size_t(dims.y) * size_t(k))] = v;
             }
         }
 
     VoxelObject obj(dims, vs);
     obj.name = "terrain " + std::to_string(tile.x) + "," + std::to_string(tile.y);
-    obj.setPalette(palette());
+    obj.setPalette(style.palette());
     obj.setData(std::move(voxels));
     obj.smoothNormals = m_s.smoothShading;
     obj.terrainRole = VoxelObject::TerrainRole::Near;
@@ -153,21 +118,20 @@ VoxelObject TerrainGenerator::generateLod(int level, glm::ivec2 coord, const std
     const glm::ivec3 dims(F, std::max(1, maxTop - base), F);
     auto at = [&](int x, int y, int z) -> size_t { return size_t(x) + size_t(F) * (size_t(y) + size_t(dims.y) * size_t(z)); };
 
-    std::vector<uint8_t> voxels(size_t(dims.x) * dims.y * dims.z, 0);
-    const int underRows = std::max(1, int(0.5f / s));
-    for (int j = 0; j < F; ++j)
-        for (int i = 0; i < F; ++i) {
-            if (top[size_t(j) * F + i] == kNone) continue;
-            const float h = H(i, j);
-            const float slope = std::max(std::abs(H(i + 1, j) - H(i - 1, j)), std::abs(H(i, j + 1) - H(i, j - 1))) / (2.0f * s);
-            const uint8_t surf = surfaceKind(colX(i), colZ(j), h, slope);
-            const uint8_t under = (surf == Sand) ? Sand : (surf == Stone || surf == Snow || surf >= Asphalt) ? Stone : Dirt;
-            const int rows = top[size_t(j) * F + i] - base;
-            for (int y = 0; y < rows; ++y) {
-                const int depth = rows - 1 - y;
-                voxels[at(i, y, j)] = depth == 0 ? surf : depth <= underRows ? under : uint8_t(Stone);
+    const TerrainStyle& style = m_map.style();
+    std::vector<uint8_t> voxels(size_t(dims.x) * dims.y * dims.z, 0), column(size_t(dims.y));
+    {
+        auto lock = m_map.readLock(); // paint
+        for (int j = 0; j < F; ++j)
+            for (int i = 0; i < F; ++i) {
+                if (top[size_t(j) * F + i] == kNone) continue;
+                const float h = H(i, j);
+                const float slope = std::max(std::abs(H(i + 1, j) - H(i - 1, j)), std::abs(H(i, j + 1) - H(i, j - 1))) / (2.0f * s);
+                const int rows = top[size_t(j) * F + i] - base;
+                style.fillColumn({colX(i), colZ(j), h, slope, m_map.paint(colX(i), colZ(j)), level, s}, column.data(), rows);
+                for (int y = 0; y < rows; ++y) voxels[at(i, y, j)] = column[size_t(rows - 1 - y)];
             }
-        }
+    }
 
     // Carve in the damage: a far voxel over a damaged near tile is solid if at least half of the
     // near voxels inside it are (below the near tile counts as solid ground, above it as air).
@@ -195,7 +159,7 @@ VoxelObject TerrainGenerator::generateLod(int level, glm::ivec2 coord, const std
                                 for (int fx = 0; fx < k; ++fx) {
                                     const int yy = fy0 + fy;
                                     uint8_t v;
-                                    if (yy < 0) v = Stone;
+                                    if (yy < 0) v = style.fill();
                                     else if (yy >= d.dims.y) v = 0;
                                     else v = src[size_t(ci * k + fx) + size_t(T) * (size_t(yy) + size_t(d.dims.y) * size_t(cj * k + fz))];
                                     if (v) { ++solid; ++counts[v & 7]; }
@@ -209,7 +173,7 @@ VoxelObject TerrainGenerator::generateLod(int level, glm::ivec2 coord, const std
 
     VoxelObject obj(dims, s);
     obj.name = "terrain lod" + std::to_string(level) + " " + std::to_string(coord.x) + "," + std::to_string(coord.y);
-    obj.setPalette(palette());
+    obj.setPalette(style.palette());
     obj.setData(std::move(voxels));
     obj.smoothNormals = m_s.smoothShading;
     obj.terrainRole = VoxelObject::TerrainRole::Far;
@@ -489,7 +453,7 @@ void Terrain::update(Scene& scene, glm::vec3 focus) {
                 res.object = VoxelObject(ed.dims, vs);
                 VoxelObject& o = res.object;
                 o.name = "terrain " + std::to_string(t.x) + "," + std::to_string(t.y) + " (damaged)";
-                o.setPalette(TerrainGenerator::palette());
+                o.setPalette(m_map->style().palette());
                 o.setData(*ed.voxels);
                 o.position = ed.position;
                 o.smoothNormals = smooth;

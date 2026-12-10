@@ -1,7 +1,7 @@
 #pragma once
 #include "voxel/render/LightSprites.h"
 #include "voxel/render/VoxelRenderer.h"
-#include "voxel/world/TerrainMap.h"
+#include "world/NaturalTerrain.h"
 #include <functional>
 #include <vector>
 #include <glm/glm.hpp>
@@ -31,7 +31,7 @@ public:
 
     RunwayLights() = default;
     // groundHeight places the approach lights, which stand past the flattened runway area.
-    void build(const TerrainMap::Runway& runway, const GroundHeightFn& groundHeight);
+    void build(const Runway& runway, const GroundHeightFn& groundHeight);
     bool empty() const { return m_static.empty(); }
 
     void emit(double time, std::vector<LightSprite>& sprites, std::vector<PointLight>* lights) const;

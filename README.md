@@ -5,17 +5,23 @@ A C++20 / OpenGL 4.6 voxel engine aimed at Teardown-style destructible worlds wi
 ## Layout
 
 ```
-engine/    Static library (Voxel::Engine). Knows nothing about any game.
+engine/    Static library (Voxel::Engine). Knows nothing about any game: it provides capabilities
+           (rendering, physics, destruction, terrain storage/streaming, cloud rendering), and
+           the game decides what to make with them.
   include/voxel/core     Application, Window, Input, Log
   include/voxel/render   Shader, Camera, GL debug output, VoxelRenderer (raymarching)
-  include/voxel/world    VoxelObject (voxel grid + palette + transform), Palette, Material, Scene
+  include/voxel/world    VoxelObject (voxel grid + palette + transform), Palette, Material, Scene,
+                         TerrainMap / Terrain / TerrainStyle (heightfield storage, streaming, LOD)
   include/voxel/physics  PhysicsWorld (Jolt wrapper, voxel collision shapes)
-  include/voxel/vehicles Airplane (flight model on a voxel body) and the trainer airplane model
   include/voxel/io       MagicaVoxel .vox load/save
   include/voxel/debug    ImGui layer (base for the in-game dev editor)
   assets/shaders         Engine shaders (voxel raymarcher, shadows, sky, ground; supports #include)
   vendor/glad            Generated GL 4.6 core loader
-sandbox/   Test app for engine features. Owns its own assets/.
+sandbox/   The game side (for now a test game). Owns its own assets/.
+  src/vehicles  Airplane (flight model on a voxel body), the trainer model, nav lights
+  src/world     NaturalTerrain (noise generator, look, runways), runway lights, weather presets
+  src/          MouseAimPilot, FighterHud, SandboxApp (the app)
+           Gameplay code is the `game` library (namespace `game`), shared by the app and tools.
 game/      (later) The actual game, linking Voxel::Engine the same way.
 cmake/     Dependency setup (GLFW, GLM, Dear ImGui, Jolt Physics via FetchContent).
 ```
@@ -68,7 +74,7 @@ Free fly camera:
 
 ## Airplanes
 
-`voxel::Airplane` (engine/include/voxel/vehicles/Airplane.h) flies a dynamic voxel object. Every fixed
+`game::Airplane` (sandbox/src/vehicles/Airplane.h) flies a dynamic voxel object. Every fixed
 step it applies forces to the Jolt body; Jolt integrates them, and collisions are the voxels' own.
 
 - **Lifting surfaces.** Each wing panel, the stabilizer and the fin is one blade element at its
@@ -89,18 +95,19 @@ step it applies forces to the Jolt body; Jolt integrates them, and collisions ar
   lift or thrust in proportion, so a plane missing a wing rolls over and falls. Hard impacts blast
   the airplane and what it hit.
 
-- **Mouse aim.** Set `Airplane::aim` to a world direction and an instructor works the stick and
-  rudder each step: it banks towards a target off to the side (up to 70 degrees, more to reverse),
-  pulls it onto the nose, levels the wings when it is there, and never pulls past an angle of
-  attack a bit under the stall. Held keys override it per axis.
+- **Mouse aim** (`game::MouseAimPilot`, sandbox/src/MouseAimPilot.h) sets the controls each fixed step
+  like a pilot would: it rolls first, then pulls only once the bank is about right; in turns it banks
+  in proportion to the heading error and pulls just enough to hold the nose at the aim's height (so
+  a level aim gives a level turn); the rudder keeps the turn coordinated (cancels sideslip), and it
+  never pulls past an angle of attack a bit under the stall. Held keys override it per axis.
 
 `buildTrainerAirplane()` makes a 1000 kg, 300 hp low-wing sport trainer (8 m long, 10 m span). It
 places the wing from the voxels' actual center of mass for a 12% static margin and sets the
 stabilizer incidence that trims it hands-off near 50 m/s. It takes off after about 10 s, climbs
 about 10 m/s (cloud base at 900 m in about 80 s) and turns 90 degrees in about 4 s with mouse aim.
 
-`build/<preset>/sandbox/flighttest [trim|takeoff|stall|roll|damage|aim|climb]` runs the flight model without a
-window and prints the flight, for tuning (also `aim` and `climb`).
+`build/<preset>/sandbox/flighttest [trim|takeoff|stall|roll|damage|aim|turn|climb]` runs the flight model
+without a window and prints the flight, for tuning (`aim`, `turn` and `climb` fly with the mouse-aim pilot).
 
 ## Engine loop
 
@@ -230,8 +237,8 @@ other materials on the palette after loading with `palette.set(index, color, mat
 
 Maps are finite heightmaps, authored in the sandbox and saved as `.terrain` files.
 
-- **`TerrainMap`** (`world/TerrainMap.h`) holds a heightmap plus a paint layer (auto, grass, dirt,
-  stone, sand, snow), centered on the world origin. Heights are 16-bit, in 1/32 m steps
+- **`TerrainMap`** (`world/TerrainMap.h`) holds a heightmap plus a paint layer (one byte per sample,
+  whose meaning is the game's), centered on the world origin. Heights are 16-bit, in 1/32 m steps
   (-1024..+1024 m), so a sample costs 3 bytes. Pick the spacing per map:
 
   | Map | Spacing | Samples | Memory | File | Generate (4 cores) |
@@ -241,17 +248,21 @@ Maps are finite heightmaps, authored in the sandbox and saved as `.terrain` file
 
   Up to 16385 samples a side. Generating or loading a big map takes seconds, so do it on a worker
   thread; both take an optional `std::atomic<float>*` for progress. The sandbox does this.
-- **Noise.** `generate(TerrainNoiseParams)` fills it from layered Perlin noise: broad continental
-  shapes, hills, bumps, ridged mountains, domain warp, and an optional flat area in the middle.
-  The parameters are saved in the file. Fine detail (`detailHeight`) is added between samples when
-  voxels are built, and is never baked.
+- **Look (`TerrainStyle`).** The game gives the map a style: the palette, which voxels each column
+  gets (from its height, slope, paint and LOD level) and fine detail added between samples. The
+  default is plain grey ground.
+- **Generation.** `generate(heightAt)` fills every sample from a function on all cores; the game
+  decides what that is. The sandbox's `game::generateNaturalTerrain` uses layered Perlin noise
+  (continental shapes, hills, bumps, ridged mountains, domain warp, an optional flat middle) and
+  saves its settings in the map's user data. `editRegion()` changes heights and paint in an area
+  (the sandbox builds its runway with it).
 - **Brushes.** `applyBrush()` raises, lowers, smooths, flattens (to the height you clicked) or
   paints, with a soft falloff. Call it every frame while the mouse is held.
-- **Auto materials.** Unpainted ground picks grass, stone on slopes steeper than about 48 degrees,
-  snow above about 45 m, and sand in basins below -3 m. Under the surface it's dirt, then stone,
-  with a bedrock layer at the bottom.
+- **The sandbox's look** (`game::NaturalTerrainStyle`): unpainted ground picks grass, stone on
+  slopes steeper than about 48 degrees, snow above about 45 m, and sand in basins below -3 m. Under
+  the surface it's dirt, then stone, with a bedrock layer at the bottom.
 - **Files.** `save(path)` / `TerrainMap::load(path)`. The binary format is described in
-  `TerrainMap.cpp`: magic `VXTR`, version, size, noise parameters, then delta-coded heights and
+  `TerrainMap.cpp`: magic `VXTR`, version, size, the game's user data (up to 4 KB), then delta-coded heights and
   run-length paint (version 2). Version 1 files (float heights) still load.
 
 **Streaming (`Terrain`).** An 8 km map at 10 cm would be trillions of voxels, so only the
@@ -298,4 +309,6 @@ and drifts with the wind. It is raymarched at half resolution against the scene 
 bricks) and upsampled with depth-aware weights. Sunlight through every voxel is baked by a compute shader when the
 sun or the clouds change. Clouds also shade the sunlight on everything below them: `sunShadow()` in
 `lighting.glsl` multiplies in `cloudShadow()`, so call `CloudRenderer::prepare()` before `VoxelRenderer::render()`.
-The sandbox's debug panel (F1) has a Clouds section with every setting.
+Which layers are out and how they look is the game's choice: the sandbox's weather presets
+(`game::applyWeather`, sandbox/src/world/Weather.h) set them. The sandbox's debug panel (F1) has a
+Clouds section with every setting.

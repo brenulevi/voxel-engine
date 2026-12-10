@@ -11,31 +11,17 @@
 
 namespace voxel {
 
-const char* terrainPaintName(TerrainPaint p) {
-    static const char* kNames[] = {"Auto", "Grass", "Dirt", "Stone", "Sand", "Snow", "Runway", "Runway mark"};
-    auto i = size_t(p);
-    return i < size_t(TerrainPaint::Count) ? kNames[i] : "?";
-}
-
-namespace {
-float smoothstep(float a, float b, float x) {
-    float t = glm::clamp((x - a) / (b - a), 0.0f, 1.0f);
-    return t * t * (3.0f - 2.0f * t);
-}
-} // namespace
-
 TerrainMap::TerrainMap(glm::vec2 sizeMeters, float cellSize)
     : m_samples(glm::clamp(glm::ivec2(glm::round(sizeMeters / cellSize)) + 1, glm::ivec2(2), glm::ivec2(kMaxSamples))),
       m_cell(cellSize),
       m_heights(size_t(m_samples.x) * size_t(m_samples.y), encode(0.0f)),
-      m_paint(m_heights.size(), uint8_t(TerrainPaint::Auto)),
-      m_detail(m_noise.seed ^ 0x9E3779B9u) {
+      m_paint(m_heights.size(), uint8_t(0)) {
     markDirty(minCorner(), maxCorner());
 }
 
 TerrainMap::TerrainMap(TerrainMap&& o) noexcept
     : m_samples(o.m_samples), m_cell(o.m_cell), m_heights(std::move(o.m_heights)), m_paint(std::move(o.m_paint)),
-      m_noise(o.m_noise), m_detail(o.m_detail), m_dirty(std::move(o.m_dirty)), m_revision(o.m_revision) {}
+      m_userData(std::move(o.m_userData)), m_style(std::move(o.m_style)), m_dirty(std::move(o.m_dirty)), m_revision(o.m_revision) {}
 
 TerrainMap& TerrainMap::operator=(TerrainMap&& o) noexcept {
     if (this != &o) {
@@ -44,8 +30,8 @@ TerrainMap& TerrainMap::operator=(TerrainMap&& o) noexcept {
         m_cell = o.m_cell;
         m_heights = std::move(o.m_heights);
         m_paint = std::move(o.m_paint);
-        m_noise = o.m_noise;
-        m_detail = o.m_detail;
+        m_userData = std::move(o.m_userData);
+        m_style = std::move(o.m_style);
         m_dirty = std::move(o.m_dirty);
         m_revision = o.m_revision + 1;
         m_dirty.push_back({minCorner(), maxCorner()});
@@ -79,16 +65,20 @@ float TerrainMap::baseHeight(float x, float z) const {
     return glm::mix(glm::mix(a, b, fx), glm::mix(d, e, fx), fz);
 }
 
-float TerrainMap::height(float x, float z) const {
-    float h = baseHeight(x, z);
-    if (m_noise.detailHeight > 0.0f && paint(x, z) < TerrainPaint::Runway) h += m_detail.fbm(glm::vec2(x, z) / m_noise.detailScale, 3) * 2.5f * m_noise.detailHeight;
-    return h;
+const TerrainStyle& TerrainMap::style() const {
+    static const TerrainStyle kDefault;
+    return m_style ? *m_style : kDefault;
 }
 
-TerrainPaint TerrainMap::paint(float x, float z) const {
+float TerrainMap::height(float x, float z) const {
+    const float h = baseHeight(x, z);
+    return m_style ? h + m_style->detail(x, z, paint(x, z)) : h;
+}
+
+uint8_t TerrainMap::paint(float x, float z) const {
     const glm::vec2 g = glm::round((glm::vec2(x, z) - minCorner()) / m_cell);
     const glm::ivec2 c = glm::clamp(glm::ivec2(g), glm::ivec2(0), m_samples - 1);
-    return TerrainPaint(m_paint[size_t(c.y) * size_t(m_samples.x) + size_t(c.x)]);
+    return m_paint[size_t(c.y) * size_t(m_samples.x) + size_t(c.x)];
 }
 
 std::optional<glm::vec3> TerrainMap::raycast(glm::vec3 origin, glm::vec3 dir, float maxDistance) const {
@@ -116,29 +106,9 @@ std::optional<glm::vec3> TerrainMap::raycast(glm::vec3 origin, glm::vec3 dir, fl
     return std::nullopt;
 }
 
-float TerrainMap::noiseHeight(const Noise2D& n, glm::vec2 p) const {
-    const TerrainNoiseParams& s = m_noise;
-    // Domain warp: bend the input a little so features don't line up with the noise lattice.
-    const glm::vec2 warp(n.fbm(p / 300.0f, 3), n.fbm(p / 300.0f + glm::vec2(5.2f, 1.3f), 3));
-    const glm::vec2 q = p + warp * s.warp;
-    // fbm stays mostly within +-0.4, so each layer is scaled up to roughly +-1 first.
-    const float continental = n.fbm(q / s.continentalScale, 4) * 2.5f;
-    const float hills = n.fbm(q / s.hillScale, 5) * 2.5f * s.hillHeight;
-    const float bumps = n.fbm(q / s.bumpScale, 3) * 2.5f * s.bumpHeight;
-    const float mask = smoothstep(s.mountainStart, s.mountainFull, continental);
-    const float ridge = n.ridged(q / s.mountainScale, 5);
-    const float mountains = ridge * std::sqrt(ridge) * s.mountainHeight * mask;
-    float h = s.baseHeight + continental * s.continentalHeight + hills + bumps + mountains;
-    if (s.flatRadius > 0.0f) h *= smoothstep(s.flatRadius, s.flatRadius + s.flatBlend, glm::length(p));
-    return h;
-}
-
-void TerrainMap::generate(const TerrainNoiseParams& params, std::atomic<float>* progress) {
+void TerrainMap::generate(const std::function<float(glm::vec2)>& heightAt, std::atomic<float>* progress) {
     std::unique_lock lock(m_mutex);
     std::atomic<int> rowsDone{0};
-    m_noise = params;
-    m_detail = Noise2D(params.seed ^ 0x9E3779B9u);
-    const Noise2D n(params.seed);
     const glm::vec2 lo = minCorner();
     // Rows are independent: split them across threads.
     const int threads = std::max(1, int(std::thread::hardware_concurrency()));
@@ -148,13 +118,13 @@ void TerrainMap::generate(const TerrainNoiseParams& params, std::atomic<float>* 
             for (int k = t; k < m_samples.y; k += threads) {
                 for (int i = 0; i < m_samples.x; ++i)
                     m_heights[size_t(k) * size_t(m_samples.x) + size_t(i)] =
-                        encode(noiseHeight(n, lo + glm::vec2(float(i), float(k)) * m_cell));
+                        encode(heightAt(lo + glm::vec2(float(i), float(k)) * m_cell));
                 const int done = ++rowsDone;
                 if (progress) progress->store(float(done) / float(m_samples.y), std::memory_order_relaxed);
             }
         }));
     for (auto& j : jobs) j.get();
-    std::fill(m_paint.begin(), m_paint.end(), uint8_t(TerrainPaint::Auto));
+    std::fill(m_paint.begin(), m_paint.end(), uint8_t(0));
     lock.unlock();
     markDirty(minCorner(), maxCorner());
 }
@@ -202,7 +172,7 @@ void TerrainMap::applyBrush(const BrushStroke& b, float dt) {
                     break;
                 }
                 case Brush::Paint:
-                    if (w > 0.15f) m_paint[idx] = uint8_t(b.paint);
+                    if (w > 0.15f) m_paint[idx] = b.paint;
                     break;
             }
             if (b.brush != Brush::Paint) m_heights[idx] = encodeDithered(h, uint32_t(idx) * 0x85EBCA6Bu ^ frameHash);
@@ -211,75 +181,21 @@ void TerrainMap::applyBrush(const BrushStroke& b, float dt) {
     markDirty(b.center - b.radius, b.center + b.radius);
 }
 
-void TerrainMap::buildRunway(const Runway& r, float shoulder) {
-    // Runway space: u along the strip (0..|length|), v across it (centered).
-    const glm::vec2 dir = r.alongX ? glm::vec2(r.length < 0 ? -1.0f : 1.0f, 0.0f) : glm::vec2(0.0f, r.length < 0 ? -1.0f : 1.0f);
-    const float len = std::abs(r.length), hw = r.width * 0.5f;
-    const glm::vec2 end = r.start + dir * len;
-    const glm::vec2 side = glm::vec2(-dir.y, dir.x);
-    const glm::vec2 bmin = glm::min(r.start, end) - glm::vec2(hw + shoulder), bmax = glm::max(r.start, end) + glm::vec2(hw + shoulder);
+void TerrainMap::editRegion(glm::vec2 min, glm::vec2 max, const std::function<void(glm::vec2, float&, uint8_t&)>& edit) {
     const glm::vec2 lo = minCorner();
-    const glm::ivec2 i0 = glm::clamp(glm::ivec2(glm::floor((bmin - lo) / m_cell)), glm::ivec2(0), m_samples - 1);
-    const glm::ivec2 i1 = glm::clamp(glm::ivec2(glm::ceil((bmax - lo) / m_cell)), glm::ivec2(0), m_samples - 1);
+    const glm::ivec2 i0 = glm::clamp(glm::ivec2(glm::floor((min - lo) / m_cell)), glm::ivec2(0), m_samples - 1);
+    const glm::ivec2 i1 = glm::clamp(glm::ivec2(glm::ceil((max - lo) / m_cell)), glm::ivec2(0), m_samples - 1);
     std::unique_lock lock(m_mutex);
     for (int k = i0.y; k <= i1.y; ++k)
         for (int i = i0.x; i <= i1.x; ++i) {
-            const glm::vec2 p = lo + glm::vec2(float(i), float(k)) * m_cell - r.start;
-            const float u = glm::dot(p, dir), v = glm::dot(p, side);
-            // Distance outside the paved rectangle (plus 4 m of level grass around it).
-            const float du = std::max({-u, u - len, 0.0f}), dv = std::max(std::abs(v) - hw, 0.0f);
-            const float out = std::max(glm::length(glm::vec2(du, dv)) - 4.0f, 0.0f);
-            if (out >= shoulder) continue;
             const size_t idx = size_t(k) * size_t(m_samples.x) + size_t(i);
-            const float w = 1.0f - smoothstep(0.0f, shoulder, out);
-            m_heights[idx] = encode(glm::mix(decode(m_heights[idx]), r.height, w));
-            if (du > 0.0f || dv > 0.0f) {
-                if (m_paint[idx] >= uint8_t(TerrainPaint::Runway)) m_paint[idx] = uint8_t(TerrainPaint::Auto);
-                continue;
-            }
-            // Markings: edge lines, a dashed centerline, threshold bars at both ends.
-            const float av = std::abs(v);
-            const bool edge = av > hw - 1.5f && av <= hw - 0.5f;
-            const bool center = av < 0.6f && std::fmod(u, 36.0f) < 18.0f && u > 40.0f && u < len - 40.0f;
-            const float endU = std::min(u, len - u);
-            const bool threshold = endU > 6.0f && endU < 30.0f && av < hw - 3.0f && std::fmod(av + 0.75f, 3.0f) < 1.5f;
-            m_paint[idx] = uint8_t(edge || center || threshold ? TerrainPaint::RunwayMark : TerrainPaint::Runway);
+            const float before = decode(m_heights[idx]);
+            float h = before;
+            edit(lo + glm::vec2(float(i), float(k)) * m_cell, h, m_paint[idx]);
+            if (h != before) m_heights[idx] = encode(h);
         }
     lock.unlock();
-    markDirty(bmin, bmax);
-}
-
-TerrainMap::Runway TerrainMap::findRunwaySite(glm::vec2 around, float length, float width, float minDistance) const {
-    Runway best;
-    best.width = width;
-    float bestScore = std::numeric_limits<float>::max();
-    const glm::vec2 dirs[4] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
-    for (int d = 0; d < 4; ++d)
-        for (float offset : {-150.0f, -50.0f, 50.0f, 150.0f}) {
-            const glm::vec2 dir = dirs[d], side(-dir.y, dir.x);
-            const glm::vec2 start = around + dir * minDistance + side * offset;
-            if (!contains(start.x, start.y) || !contains(start.x + dir.x * length, start.y + dir.y * length)) continue;
-            float sum = 0.0f, sum2 = 0.0f;
-            int n = 0;
-            for (float u = 0.0f; u <= length; u += 8.0f)
-                for (float v : {-width * 0.5f, 0.0f, width * 0.5f}) {
-                    const glm::vec2 p = start + dir * u + side * v;
-                    const float h = baseHeight(p.x, p.y);
-                    sum += h;
-                    sum2 += h * h;
-                    ++n;
-                }
-            const float mean = sum / float(n), var = std::max(sum2 / float(n) - mean * mean, 0.0f);
-            const float score = var + std::abs(mean) * 0.5f; // prefer flat, and low (it's near the start area)
-            if (score < bestScore) {
-                bestScore = score;
-                best.start = start;
-                best.length = (d == 1 || d == 3) ? -length : length;
-                best.alongX = d < 2;
-                best.height = mean;
-            }
-        }
-    return best;
+    markDirty(min, max);
 }
 
 void TerrainMap::markDirty(glm::vec2 min, glm::vec2 max) {
@@ -292,7 +208,7 @@ std::vector<TerrainMap::Rect> TerrainMap::takeDirty() { return std::exchange(m_d
 // --- .terrain files ------------------------------------------------------------------
 // Little-endian binary:
 //   "VXTR", u32 version, i32 samplesX, i32 samplesZ, f32 cellSize,
-//   u32 noiseParamBytes, TerrainNoiseParams fields (u32 seed, then f32s in declaration order),
+//   u32 userDataBytes, the game's user data (e.g. its generator settings; at most 4096 bytes),
 //   then the layers, row-major with x fastest:
 //   version 2: heights as 16-bit steps of 1/32 m (value - 32768), each stored as the
 //              difference from the sample to its left (the first of a row: from the sample
@@ -341,13 +257,6 @@ struct Reader {
     }
 };
 
-// Field list shared by save and load, so they can't drift apart.
-template <class F> void forEachNoiseFloat(TerrainNoiseParams& p, F&& f) {
-    for (float* v : {&p.baseHeight, &p.warp, &p.continentalScale, &p.continentalHeight, &p.hillScale, &p.hillHeight,
-                     &p.bumpScale, &p.bumpHeight, &p.mountainScale, &p.mountainHeight, &p.mountainStart,
-                     &p.mountainFull, &p.flatRadius, &p.flatBlend, &p.detailScale, &p.detailHeight})
-        f(*v);
-}
 } // namespace
 
 bool TerrainMap::save(const std::string& path) const {
@@ -362,12 +271,9 @@ bool TerrainMap::save(const std::string& path) const {
     put(f, int32_t(m_samples.x));
     put(f, int32_t(m_samples.y));
     put(f, m_cell);
-    TerrainNoiseParams p = m_noise;
-    uint32_t bytes = 4;
-    forEachNoiseFloat(p, [&](float&) { bytes += 4; });
+    const uint32_t bytes = uint32_t(std::min<size_t>(m_userData.size(), 4096));
     put(f, bytes);
-    put(f, p.seed);
-    forEachNoiseFloat(p, [&](float& v) { put(f, v); });
+    f.write(reinterpret_cast<const char*>(m_userData.data()), std::streamsize(bytes));
 
     const size_t W = size_t(m_samples.x);
     std::vector<uint8_t> out;
@@ -420,19 +326,18 @@ std::optional<TerrainMap> TerrainMap::load(const std::string& path, std::atomic<
         log::error("terrain: ", path, " is not a .terrain file this version can read");
         return std::nullopt;
     }
-    TerrainNoiseParams p;
-    std::streamoff paramsStart = f.tellg();
-    get(f, p.seed);
-    forEachNoiseFloat(p, [&](float& v) { get(f, v); });
-    f.seekg(paramsStart + std::streamoff(bytes)); // skip fields from newer writers
+    std::vector<uint8_t> userData(bytes);
+    if (bytes && !f.read(reinterpret_cast<char*>(userData.data()), std::streamsize(bytes))) {
+        log::error("terrain: ", path, " is truncated");
+        return std::nullopt;
+    }
 
     TerrainMap map(glm::vec2(float(sx - 1), float(sz - 1)) * cell, cell);
     map.m_samples = {sx, sz};
     const size_t W = size_t(sx), count = size_t(sx) * size_t(sz);
     map.m_heights.assign(count, encode(0.0f));
     map.m_paint.assign(count, 0);
-    map.m_noise = p;
-    map.m_detail = Noise2D(p.seed ^ 0x9E3779B9u);
+    map.m_userData = std::move(userData);
     bool ok = true;
     if (version == 1) {
         std::vector<float> row(W);
@@ -466,7 +371,6 @@ std::optional<TerrainMap> TerrainMap::load(const std::string& path, std::atomic<
         log::error("terrain: ", path, " is truncated or damaged");
         return std::nullopt;
     }
-    for (auto& v : map.m_paint) v = std::min<uint8_t>(v, uint8_t(TerrainPaint::Count) - 1);
     map.m_dirty = {{map.minCorner(), map.maxCorner()}};
     if (progress) progress->store(1.0f);
     log::info("terrain: loaded ", path, " (", sx, "x", sz, " samples, ", cell, " m)");

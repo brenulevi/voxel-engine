@@ -73,7 +73,7 @@ private:
     std::unique_ptr<game::Airplane> m_airplane;
     voxel::VoxelObject* m_plane = nullptr; // owned by the scene; null when there is none
     bool m_flyCamera = false;              // debug: free camera instead of the chase camera
-    std::optional<voxel::TerrainMap::Runway> m_runway;
+    std::optional<game::Runway> m_runway;
     glm::quat m_chaseRotation{1.0f, 0.0f, 0.0f, 0.0f};
     bool m_chaseInit = false;
     bool m_chaseFollowBank = true;
@@ -139,7 +139,7 @@ private:
     std::shared_ptr<voxel::TerrainMap> m_map;
     std::unique_ptr<voxel::Terrain> m_terrain; // null when the flat test ground is used
     voxel::TerrainSettings m_terrainSettings;
-    voxel::TerrainNoiseParams m_noiseParams;
+    game::TerrainNoiseParams m_noiseParams;
     bool m_useTerrain = true;
     int m_mapSize = 8192;   // meters, for new maps
     float m_mapCell = 1.0f; // meters between height samples, for new maps

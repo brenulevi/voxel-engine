@@ -1,5 +1,6 @@
 add_library(voxel_engine STATIC
     src/core/Application.cpp
+    src/world/TerrainStyle.cpp
     src/core/Window.cpp
     src/core/Input.cpp
     src/render/Shader.cpp

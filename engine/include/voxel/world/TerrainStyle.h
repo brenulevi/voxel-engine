@@ -1,0 +1,38 @@
+#pragma once
+#include "voxel/world/Palette.h"
+#include <cstdint>
+
+namespace voxel {
+
+// One column of terrain voxels being built: where it is and the shape of the ground there.
+struct TerrainColumn {
+    float x = 0.0f, z = 0.0f; // world position of the column center
+    float height = 0.0f;      // ground height (m), detail included
+    float slope = 0.0f;       // rise over run, steepest of the two axes
+    uint8_t paint = 0;        // the map's paint value here (its meaning is the game's)
+    int lodLevel = 0;         // 0 = near (destructible) tile, 1+ = far tile with voxels 2^level bigger
+    float voxelSize = 0.1f;   // edge of one voxel in this tile (m)
+};
+
+// How a terrain looks: the game decides, the engine only stores, streams and draws it.
+// The engine calls these from background threads, so implementations must be thread-safe
+// (const, no shared mutable state). The default is plain grey ground with no detail.
+class TerrainStyle {
+public:
+    virtual ~TerrainStyle() = default;
+
+    // Colors and materials of the voxel values the style uses.
+    virtual Palette palette() const;
+    // Voxels of one column from the surface down: out[0] is the surface voxel, out[d] the voxel
+    // d below it, for d < depth. Called once per column.
+    virtual void fillColumn(const TerrainColumn& column, uint8_t* out, int depth) const;
+    // The unbreakable bottom row of near tiles.
+    virtual uint8_t bedrock() const { return 2; }
+    // Solid ground below a damaged near tile, when far tiles carve its damage in.
+    virtual uint8_t fill() const { return 1; }
+    // Fine height added between heightmap samples (m), so slopes aren't glassy smooth. Part of
+    // TerrainMap::height(), so physics and voxels agree.
+    virtual float detail(float /*x*/, float /*z*/, uint8_t /*paint*/) const { return 0.0f; }
+};
+
+} // namespace voxel
