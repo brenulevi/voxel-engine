@@ -33,7 +33,7 @@ target_compile_definitions(voxel_engine PUBLIC
     $<$<CONFIG:Debug>:VOXEL_DEBUG>)
 
 if(MSVC)
-    target_compile_options(voxel_engine PRIVATE /W4 /permissive-)
+    target_compile_options(voxel_engine PRIVATE /W4 /permissive- /utf-8)
 else()
     target_compile_options(voxel_engine PRIVATE -Wall -Wextra -Wpedantic)
 endif()

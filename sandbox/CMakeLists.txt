@@ -6,7 +6,7 @@ target_link_libraries(sandbox PRIVATE Voxel::Engine)
 target_compile_definitions(sandbox PRIVATE SANDBOX_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets")
 
 if(MSVC)
-    target_compile_options(sandbox PRIVATE /W4)
+    target_compile_options(sandbox PRIVATE /W4 /utf-8)
     set_property(DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT sandbox)
 else()
     target_compile_options(sandbox PRIVATE -Wall -Wextra -Wpedantic)
