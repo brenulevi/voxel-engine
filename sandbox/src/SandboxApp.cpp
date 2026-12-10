@@ -357,7 +357,7 @@ void SandboxApp::updateAimCamera(float alpha) {
 
 // Aim circle (where the instructor flies to) and the nose cross (where the airplane points).
 void SandboxApp::drawAimMarkers() {
-    if (!m_plane || m_flyCamera || !m_mouseAim || !m_airplane) return;
+    if (!m_plane || m_flyCamera || !m_mouseAim || !m_airplane || m_hud.settings.enabled) return;
     const glm::mat4 vp = m_camera.projection(window().aspectRatio()) * m_camera.view();
     const glm::vec2 size = glm::vec2(window().windowSize());
     auto project = [&](glm::vec3 w, ImVec2& out) {
@@ -402,6 +402,21 @@ void SandboxApp::updateChaseCamera(float alpha) {
 
 void SandboxApp::airplaneHud() {
     if (!m_airplane || !m_plane) return;
+    if (m_hud.settings.enabled) {
+        if (m_flyCamera) return; // debug camera: no HUD
+        FighterHudInput in;
+        in.viewProj = m_camera.projection(window().aspectRatio()) * m_camera.view();
+        in.cameraPosition = m_camera.position;
+        in.screen = glm::vec2(window().windowSize());
+        in.planeRotation = m_plane->rotation;
+        in.telemetry = m_airplane->telemetry();
+        in.surfaces = m_airplane->surfaces();
+        if (m_mouseAim) in.aim = aimDirection();
+        in.time = glfwGetTime();
+        in.autopilot = m_autopilot;
+        m_hud.draw(ImGui::GetBackgroundDrawList(), in);
+        return;
+    }
     const auto& t = m_airplane->telemetry();
     const auto& c = m_airplane->surfaces();
     const ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -763,6 +778,10 @@ void SandboxApp::readProfileEnv() {
     if (const char* v = env("PROFILE_SCREENSHOT")) m_screenshotPath = v;
     if (const char* v = env("PROFILE_SCREENSHOT_T")) m_screenshotTime = std::atof(v);
     if (const char* v = env("PROFILE_SCREENSHOT_AB")) m_screenshotAB = std::atoi(v);
+    if (const char* v = env("PROFILE_SCREENSHOT_HUD")) { // the game view with its HUD, no debug panel
+        m_screenshotWithHud = std::atoi(v) != 0;
+        if (m_screenshotWithHud) m_showDebug = false;
+    }
     if (const char* v = env("PLANE_AUTO")) m_autopilot = std::atoi(v) != 0; // test pilot flies the airplane
     if (const char* v = env("PLANE_FLY_CAM")) m_flyCamera = std::atoi(v) != 0;
     if (const char* v = env("PROFILE_NIGHT")) setNight(std::atoi(v) != 0);
@@ -1123,7 +1142,9 @@ void SandboxApp::onRender(double alpha) {
     m_frameRow.features = profileFeatureBits();
     m_frameRow.valid = true;
     if (!m_screenshotPath.empty() && m_profileStart > 0.0 && glfwGetTime() - m_profileStart >= m_screenshotTime) {
-        if (!m_screenshotAB) {
+        if (m_screenshotWithHud && !m_screenshotAB) {
+            // taken in onFrameEnd, after the UI
+        } else if (!m_screenshotAB) {
             saveScreenshot(m_screenshotPath); // before ImGui, so the panel isn't in it
             m_screenshotPath.clear();
         } else {
@@ -1160,6 +1181,14 @@ void SandboxApp::saveScreenshot(const std::string& path) {
     std::fwrite(pixels.data(), 1, pixels.size(), f);
     std::fclose(f);
     voxel::log::info("Screenshot saved to ", path);
+}
+
+void SandboxApp::onFrameEnd() {
+    if (m_screenshotWithHud && !m_screenshotAB && !m_screenshotPath.empty() && m_profileStart > 0.0 &&
+        glfwGetTime() - m_profileStart >= m_screenshotTime) {
+        saveScreenshot(m_screenshotPath);
+        m_screenshotPath.clear();
+    }
 }
 
 void SandboxApp::onImGui() {
@@ -1222,6 +1251,7 @@ void SandboxApp::onImGui() {
     ImGui::SameLine();
     ImGui::Checkbox("Keyboard camera banks", &m_chaseFollowBank);
     ImGui::SliderFloat("Chase distance", &m_chaseDistance, 6.0f, 80.0f, "%.0f m");
+    m_hud.settingsUi();
     if (m_airplane) {
         ImGui::Checkbox("Crash damage", &m_airplane->crashDamage);
         ImGui::SameLine();

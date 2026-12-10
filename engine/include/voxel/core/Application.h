@@ -31,6 +31,7 @@ protected:
     virtual void onUpdate(double /*dt*/) {}       // once per frame, variable dt
     virtual void onRender(double /*alpha*/) {}    // alpha = interpolation factor between fixed steps
     virtual void onImGui() {}
+    virtual void onFrameEnd() {}                 // after ImGui is drawn, before the swap (screenshots with the UI)
 
     Window& window() { return *m_window; }
     Input& input() { return m_window->input(); }

@@ -88,6 +88,7 @@ struct AirplaneTelemetry {
     float altitude = 0.0f;         // m above y = 0
     float heightAboveGround = 0.0f;
     float verticalSpeed = 0.0f;    // m/s
+    glm::vec3 velocity{0.0f};      // m/s, world space (the flight path)
     float angleOfAttack = 0.0f;    // rad, of the body
     float sideslip = 0.0f;         // rad
     float gLoad = 1.0f;            // along the body's up axis

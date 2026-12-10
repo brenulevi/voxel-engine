@@ -1,4 +1,5 @@
 #pragma once
+#include "FighterHud.h"
 #include "voxel/core/Application.h"
 #include "voxel/render/Camera.h"
 #include "voxel/render/CloudRenderer.h"
@@ -32,6 +33,7 @@ protected:
     void onUpdate(double dt) override;
     void onRender(double alpha) override;
     void onImGui() override;
+    void onFrameEnd() override;
 
 private:
     void buildScene();
@@ -63,6 +65,8 @@ private:
     void updateChaseCamera(float alpha);
     void setFlyCamera(bool fly);
     void airplaneHud();
+    FighterHud m_hud;
+    bool m_screenshotWithHud = false; // PROFILE_SCREENSHOT_HUD=1: the screenshot is taken after the UI is drawn
     float groundHeight(float x, float z) const;
     std::unique_ptr<voxel::Airplane> m_airplane;
     voxel::VoxelObject* m_plane = nullptr; // owned by the scene; null when there is none

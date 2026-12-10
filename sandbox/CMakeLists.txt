@@ -1,4 +1,4 @@
-add_executable(sandbox src/main.cpp src/SandboxApp.cpp)
+add_executable(sandbox src/main.cpp src/SandboxApp.cpp src/FighterHud.cpp)
 target_link_libraries(sandbox PRIVATE Voxel::Engine)
 
 # Assets are read straight from the source tree during development,

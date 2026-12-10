@@ -61,6 +61,7 @@ void Application::run() {
         m_imgui->beginFrame();
         onImGui();
         m_imgui->endFrame();
+        onFrameEnd();
         const double tSwap = glfwGetTime();
         m_imguiMs = float((tSwap - tImgui) * 1000.0);
 

@@ -570,6 +570,7 @@ void Airplane::fixedUpdate(Scene& scene, VoxelObject& object, float dt, const Gr
     t.groundSpeed = glm::length(glm::vec2(vel.x, vel.z));
     t.altitude = com.y;
     t.verticalSpeed = vel.y;
+    t.velocity = vel;
     t.angleOfAttack = bodyAlpha;
     t.sideslip = sideslip;
     t.thrust = thrust;
