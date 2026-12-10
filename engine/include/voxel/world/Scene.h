@@ -21,6 +21,8 @@ struct SceneStats {
     int lastSplitPieces = 0;
     int lastDustVoxels = 0;
     float lastSplitMs = 0.0f;
+    float lastAddConnectivityMs = 0.0f; // add(): labelling the voxels (0 when done ahead, see add)
+    float lastAddBodyMs = 0.0f;         // add(): shape (unless prebuilt) and body
 };
 
 // Owns the world's voxel objects and keeps them in sync with their physics bodies.
@@ -36,9 +38,15 @@ public:
 
     VoxelObject& add(VoxelObject&& object, BodyType type,
                      glm::vec3 linearVelocity = glm::vec3(0.0f), glm::vec3 angularVelocity = glm::vec3(0.0f));
+    // With work done ahead on another thread: the object's connectivity already labelled (its
+    // collision dirty chunks taken), and its shape from PhysicsWorld::buildVoxelShape.
+    VoxelObject& add(VoxelObject&& object, BodyType type, const VoxelShapeRef& shape);
     void clear();
     // Removes one object (and its body). Returns false if it isn't in the scene (any more).
     bool remove(const VoxelObject* object);
+    // Takes an object out of the scene without destroying it (its body is removed). physicsShape
+    // receives the body's shape, to free later. Null if the object isn't in the scene.
+    std::unique_ptr<VoxelObject> release(const VoxelObject* object, std::shared_ptr<void>* physicsShape = nullptr);
     bool contains(const VoxelObject* object) const;
 
     // Physics tick. Call from Application::onFixedUpdate.
@@ -64,6 +72,7 @@ private:
     };
     void splitIslands(size_t index, std::vector<Piece>& spawned);
     void removeAt(size_t index);
+    VoxelObject& add(VoxelObject&& object, BodyType type, glm::vec3 lin, glm::vec3 ang, const VoxelShapeRef& shape);
 
     PhysicsWorld m_physics;
     std::vector<std::unique_ptr<VoxelObject>> m_objects;

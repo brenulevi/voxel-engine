@@ -1,4 +1,5 @@
 #pragma once
+#include "voxel/physics/PhysicsWorld.h"
 #include "voxel/world/Palette.h"
 #include "voxel/world/TerrainMap.h"
 #include "voxel/world/VoxelObject.h"
@@ -31,7 +32,16 @@ struct TerrainSettings {
     float fadeWidth = 8.0f;       // near tiles blend into the far voxels over this band at the edge (m)
     bool smoothShading = false;   // shade terrain with the slope instead of cube faces (not cubic)
     float rebuildDelay = 0.35f;   // after an edit, wait this long (s) before rebuilding voxel tiles there
+    // Adding a finished voxel tile to the scene (body + bookkeeping) runs on the main thread: up to
+    // addBudgetMs of it per frame, at least one tile (0 = maxTilesAddedPerFrame tiles instead).
+    float addBudgetMs = 2.0f;
     int maxTilesAddedPerFrame = 2;
+    // Do the connectivity labelling, physics shape and render data (occupancy bricks) of a voxel tile
+    // on its background thread too, so adding it only adds the body. Off = all of that on the main thread.
+    bool prepareInBackground = true;
+    // Start generating tiles this many seconds of movement ahead (camera velocity), and keep them
+    // ready until they come within nearRadius. 0 = no prefetch.
+    float prefetchSeconds = 1.5f;
     int maxTilesGenerating = 4;   // background threads generating voxel tiles at once
     int maxLodGenerating = 8;     // background threads generating far tiles at once
 };
@@ -137,8 +147,25 @@ public:
         int lodTiles = 0;
         int lodGenerating = 0;
         float lastAddMs = 0.0f; // main-thread cost of the last tile added (scene + physics)
+        // This frame (main thread): tiles added and removed, and what adding them cost; update() and the
+        // far tile part of it.
+        int tilesAdded = 0, tilesRemoved = 0, readyTiles = 0, prefetching = 0;
+        float addMs = 0.0f, addConnectivityMs = 0.0f, addBodyMs = 0.0f, removeMs = 0.0f, updateMs = 0.0f, lodMs = 0.0f;
+        // Background threads, last tile: generating the voxels, and the work done ahead (connectivity,
+        // shape, render data).
+        float workerGenMs = 0.0f, workerPrepareMs = 0.0f;
+        // updateLod breakdown: quadtree walk, collecting/swapping tiles, starting jobs; GL textures
+        // of tiles going away (freed here; the rest of each tile is freed on a worker).
+        float lodSelectMs = 0.0f, lodSwapMs = 0.0f, lodLaunchMs = 0.0f, gpuReleaseMs = 0.0f;
+        glm::vec2 velocity{0.0f}; // focus velocity used for prefetching (m/s)
     };
     const Stats& stats() const { return m_stats; }
+    // Streaming options that may change at any time (for A/B profiling).
+    void setStreaming(bool prepareInBackground, float addBudgetMs, float prefetchSeconds) {
+        m_settings.prepareInBackground = prepareInBackground;
+        m_settings.addBudgetMs = addBudgetMs;
+        m_settings.prefetchSeconds = prefetchSeconds;
+    }
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -159,7 +186,15 @@ private:
     void markLodDirty(glm::vec2 min, glm::vec2 max) { m_lodEdits.push_back({min, max}); }
     void selectLod(int level, glm::ivec2 coord, glm::vec2 focus, float altitude, std::vector<uint64_t>& out) const;
     bool tileInMap(glm::ivec2 tile, float size) const;
-    void addTile(Scene& scene, glm::ivec2 tile, VoxelObject&& object, size_t generatedSolid);
+    // A voxel tile from a background job, with whatever was done ahead for it.
+    struct TileResult {
+        VoxelObject object{glm::ivec3(1)};
+        VoxelShapeRef shape;    // null: built when added
+        size_t generatedSolid = 0; // SIZE_MAX: restored from damage
+        float genMs = 0.0f, prepareMs = 0.0f;
+    };
+    void addTile(Scene& scene, glm::ivec2 tile, TileResult&& result);
+    void prepareTile(TileResult& r, bool ahead) const;
     void handleEdits(Scene& scene);
     void updateLod(glm::vec3 focus);
     void dropFinishedDiscards();
@@ -179,7 +214,8 @@ private:
     TerrainSettings m_settings;
     TerrainGenerator m_generator;
     std::unordered_map<uint64_t, Loaded> m_loaded;
-    std::unordered_map<uint64_t, std::future<VoxelObject>> m_pending;
+    std::unordered_map<uint64_t, std::future<TileResult>> m_pending;
+    std::unordered_map<uint64_t, TileResult> m_ready;            // finished ahead of need (prefetch)
     std::unordered_map<uint64_t, Edited> m_edits;
     std::unordered_map<uint64_t, Clock::time_point> m_stale;     // voxel tiles waiting after a map edit
     std::unordered_map<uint64_t, LodTile> m_lod;                  // shown
@@ -188,12 +224,19 @@ private:
     std::unordered_map<uint64_t, std::future<VoxelObject>> m_lodPending;
     std::unordered_set<uint64_t> m_lodDirty;                      // far tiles to regenerate
     Clock::time_point m_lastLodRegen{};
-    std::vector<std::future<VoxelObject>> m_discardTiles;          // results nobody wants any more
+    std::vector<std::future<TileResult>> m_discardTiles;          // results nobody wants any more
     std::vector<std::future<VoxelObject>> m_discardLod;
+    std::vector<std::future<void>> m_discardObjects;              // tiles being freed on a worker
+    // Free a tile that left the scene or the far set: GL textures now, memory and physics shape on a worker.
+    void discardLater(std::unique_ptr<VoxelObject> object, std::shared_ptr<void> physicsShape = {});
     std::vector<VoxelObject*> m_lodObjects;
     Stats m_stats;
     glm::vec2 m_focus{0.0f};
     float m_altitude = 0.0f;
+    glm::vec2 m_velocity{0.0f};     // smoothed focus velocity (m/s), for prefetching
+    glm::vec2 m_prevFocus{0.0f};
+    Clock::time_point m_prevTime{};
+    bool m_haveFocus = false;
     float m_fovY = 1.2217305f; // 70 degrees
     int m_viewportHeight = 900;
 };

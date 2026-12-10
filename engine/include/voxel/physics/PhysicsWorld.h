@@ -12,6 +12,11 @@ class VoxelObject;
 enum class BodyType { Static, Dynamic };
 
 using BodyHandle = uint32_t;
+
+// A voxel collision shape built ahead of time, on any thread (PhysicsWorld::buildVoxelShape), so only
+// adding the body is left for the thread that owns the physics world. Use it for one body only.
+class VoxelShape;
+using VoxelShapeRef = std::shared_ptr<VoxelShape>;
 constexpr BodyHandle kInvalidBody = 0xFFFFFFFFu;
 
 struct PhysicsStats {
@@ -36,13 +41,19 @@ public:
 
     // Builds the collision shape from the object's voxels: one sub-shape per non-empty chunk,
     // each a compound of boxes found by greedily merging voxels.
-    // Returns kInvalidBody if the object has no solid voxels.
+    // Returns kInvalidBody if the object has no solid voxels. With shape (from buildVoxelShape for
+    // this object, unchanged since), the shape isn't built again.
     BodyHandle createVoxelBody(const VoxelObject& object, BodyType type,
                                glm::vec3 linearVelocity = glm::vec3(0.0f),
-                               glm::vec3 angularVelocity = glm::vec3(0.0f));
+                               glm::vec3 angularVelocity = glm::vec3(0.0f), const VoxelShapeRef& shape = nullptr);
+    // The shape createVoxelBody would build, built on the calling thread (any thread; Jolt shape
+    // creation is thread-safe). Null when the object has no solid voxels.
+    static VoxelShapeRef buildVoxelShape(const VoxelObject& object);
     // Rebuilds only the given chunks' sub-shapes after their voxels changed. Keeps the body where it is.
     void updateVoxelShape(BodyHandle body, const VoxelObject& object, const std::vector<int>& chunks);
-    void removeBody(BodyHandle body);
+    // Returns the body's voxel shape, if it had one, so its last reference (freeing hundreds of
+    // sub-shapes) can be dropped on another thread; ignore it to free the shape here.
+    std::shared_ptr<void> removeBody(BodyHandle body);
 
     void getTransform(BodyHandle body, glm::vec3& position, glm::quat& rotation) const;
     void setTransform(BodyHandle body, glm::vec3 position, glm::quat rotation);

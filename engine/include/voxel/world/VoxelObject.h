@@ -12,6 +12,7 @@
 namespace voxel {
 
 class GpuVolume;
+struct PreparedVolume;
 
 struct VoxelHit {
     glm::ivec3 voxel;      // grid coordinate of the voxel that was hit
@@ -104,6 +105,10 @@ public:
     // Simulation side: chunks whose collision / connectivity must be rebuilt (consumed by Scene).
     bool collisionDirty() const { return !m_collisionDirty.empty(); }
     std::vector<int> takeCollisionDirtyChunks();
+    // Bumped by every change to the voxels or the palette (not by moving the object).
+    // Drop the GPU copy (GL thread only); the object can then be destroyed on any thread.
+    void releaseGpu();
+    uint32_t contentVersion() const { return m_contentVersion; }
 
     // Per-chunk connected components, maintained by Scene for destruction.
     VoxelConnectivity connectivity;
@@ -128,6 +133,10 @@ private:
     bool m_paletteDirty = true;
 
     std::unique_ptr<GpuVolume> m_gpu; // created lazily by VoxelRenderer
+    // Render data built ahead of time on any thread (VoxelRenderer::prepare), used by the first upload
+    // if the content hasn't changed since.
+    std::unique_ptr<PreparedVolume> m_prepared;
+    uint32_t m_contentVersion = 0;
 };
 
 } // namespace voxel

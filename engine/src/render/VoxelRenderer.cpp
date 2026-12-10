@@ -46,6 +46,38 @@ GpuVolume::GpuVolume(glm::ivec3 d) : dims(d) {
     }
 }
 
+namespace {
+struct Retired {
+    std::unique_ptr<GpuVolume> volume;
+    uint32_t frame;
+};
+std::vector<Retired> g_retired; // GL thread only
+uint32_t g_retireFrame = 0;
+} // namespace
+
+void GpuVolume::retire(std::unique_ptr<GpuVolume> volume) {
+    if (volume) g_retired.push_back({std::move(volume), g_retireFrame});
+}
+
+size_t GpuVolume::retiredCount() { return g_retired.size(); }
+
+int GpuVolume::collectRetired(float budgetMs, bool all) {
+    const uint32_t frame = g_retireFrame++;
+    const auto t0 = std::chrono::steady_clock::now();
+    size_t n = 0;
+    while (n < g_retired.size()) {
+        if (!all) {
+            if (frame - g_retired[n].frame < kRetireFrames) break; // oldest first: the rest are newer
+            const float spent = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (n > 0 && spent >= budgetMs) break;
+        }
+        g_retired[n].volume.reset();
+        ++n;
+    }
+    g_retired.erase(g_retired.begin(), g_retired.begin() + std::ptrdiff_t(n));
+    return int(n);
+}
+
 GpuVolume::~GpuVolume() {
     glDeleteTextures(1, &occupancyTexture);
     glDeleteTextures(1, &voxelTexture);
@@ -153,6 +185,7 @@ VoxelRenderer::~VoxelRenderer() {
     glDeleteTextures(1, &m_coarseTex);
     glDeleteBuffers(1, &m_clusterLights);
     glDeleteQueries(kQuerySlots * kQueriesPerSlot, &m_queries[0][0]);
+    GpuVolume::collectRetired(0.0f, true);
     deleteTargets({&m_shadowFbo, &m_sceneFbo, &m_aoFbo, &m_aoBlurFbo, &m_pointShadowFbo, &m_glassFbo},
                   {&m_shadowDepth, &m_shadowTint, &m_shadowCacheDepth, &m_shadowCacheTint, &m_direct, &m_ambient, &m_normal, &m_depth, &m_ao, &m_aoBlur,
                    &m_pointShadowDepth, &m_pointShadowTint, &m_glassRadiance, &m_glassTransmittance, &m_glassRefract});
@@ -261,46 +294,118 @@ void VoxelRenderer::ensurePointShadows(int size) {
     glNamedFramebufferReadBuffer(m_pointShadowFbo, GL_NONE);
 }
 
+namespace {
+bool anyLightMaterial(const Palette& pal) {
+    for (int i = 1; i < 256; ++i)
+        if (pal.materials[size_t(i)] == Material::Light) return true;
+    return false;
+}
+
+// The emissive cluster of one chunk (count 0 when it has no light voxels).
+GpuVolume::EmissiveCluster scanEmissive(const VoxelObject& obj, int chunk, bool anyLight) {
+    GpuVolume::EmissiveCluster c;
+    if (!anyLight) return c;
+    const auto& pal = obj.palette();
+    const glm::ivec3 lo = obj.chunkMin(chunk), hi = obj.chunkMax(chunk);
+    glm::vec3 bmin(1e9f), bmax(-1e9f), open(0.0f);
+    for (int z = lo.z; z < hi.z; ++z)
+        for (int y = lo.y; y < hi.y; ++y)
+            for (int x = lo.x; x < hi.x; ++x) {
+                uint8_t v = obj.get({x, y, z});
+                if (!v || pal.materials[v] != Material::Light) continue;
+                glm::vec3 p = glm::vec3(x, y, z) + 0.5f;
+                c.center += p;
+                c.color += glm::pow(glm::vec3(pal.colors[v]) / 255.0f, glm::vec3(2.2f));
+                c.count += 1.0f;
+                bmin = glm::min(bmin, p);
+                bmax = glm::max(bmax, p);
+                // Which way does this light voxel face? Sum directions toward empty neighbours.
+                static const glm::ivec3 kDirs[6] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+                for (const glm::ivec3& d : kDirs)
+                    if (!obj.get(glm::ivec3(x, y, z) + d)) open += glm::vec3(d);
+            }
+    if (c.count > 0.0f) {
+        c.center /= c.count;
+        c.color /= c.count;
+        c.extent = glm::length(bmax - bmin) * 0.5f + 0.5f;
+        // A lamp flush with a wall would light the wall at a grazing angle only. Move the light
+        // one voxel out of the surface it faces, like a real bulb sitting in front of its socket.
+        if (glm::dot(open, open) > 1e-4f) c.center += glm::normalize(open);
+    }
+    return c;
+}
+
+// Occupancy bits per palette index: 1 = voxel, 3 = opaque voxel.
+std::array<uint8_t, 256> occupancyBits(const Palette& pal) {
+    std::array<uint8_t, 256> bits;
+    bits[0] = 0;
+    for (size_t i = 1; i < 256; ++i) bits[i] = pal.materials[i] == Material::Glass ? 1 : 3;
+    return bits;
+}
+
+// Bits 0-1 of every occupancy level over one 16^3 chunk (= 4^3 texels of level 0, 2^3 of level 1,
+// 1 of level 2). Bit 2 is cleared (see dilateNearOpaque).
+void buildOccupancyChunk(const VoxelObject& obj, std::vector<uint8_t>* occ, glm::ivec3 occDims,
+                         const std::array<uint8_t, 256>& bits, int chunk) {
+    const glm::ivec3 d = obj.dims();
+    const uint8_t* vox = obj.data().data();
+    const glm::ivec3 od[3] = {occDims, occDims >> 1, occDims >> 2};
+    auto at = [&](int l, glm::ivec3 c) -> uint8_t& { return occ[l][size_t(c.x + od[l].x * (c.y + od[l].y * c.z))]; };
+    const glm::ivec3 lo = obj.chunkMin(chunk), hi = obj.chunkMax(chunk);
+    const glm::ivec3 b0 = lo / 4;
+    uint8_t l0[4][4][4] = {};
+    for (int z = lo.z; z < hi.z; ++z)
+        for (int y = lo.y; y < hi.y; ++y) {
+            const uint8_t* row = vox + size_t(d.x) * (size_t(y) + size_t(d.y) * z);
+            uint8_t* dst = l0[(z - lo.z) >> 2][(y - lo.y) >> 2];
+            for (int x = lo.x; x < hi.x; ++x) dst[(x - lo.x) >> 2] |= bits[row[x]];
+        }
+    uint8_t l1[2][2][2] = {};
+    uint8_t l2 = 0;
+    for (int z = 0; z < 4; ++z)
+        for (int y = 0; y < 4; ++y)
+            for (int x = 0; x < 4; ++x) {
+                const uint8_t v = l0[z][y][x];
+                at(0, b0 + glm::ivec3(x, y, z)) = v;
+                l1[z >> 1][y >> 1][x >> 1] |= v;
+                l2 |= v;
+            }
+    for (int z = 0; z < 2; ++z)
+        for (int y = 0; y < 2; ++y)
+            for (int x = 0; x < 2; ++x) at(1, b0 / 2 + glm::ivec3(x, y, z)) = l1[z][y][x];
+    at(2, b0 / 4) = l2;
+}
+} // namespace
+
+void VoxelRenderer::prepare(VoxelObject& obj) {
+    auto p = std::make_unique<PreparedVolume>();
+    p->contentVersion = obj.contentVersion();
+    p->occDims = GpuVolume::occDimsFor(obj.dims());
+    for (int l = 0; l < GpuVolume::kOccLevels; ++l) {
+        const glm::ivec3 ld = p->occDims >> l;
+        p->occ[l].assign(size_t(ld.x) * ld.y * ld.z, 0);
+    }
+    const auto bits = occupancyBits(obj.palette());
+    for (int c = 0; c < obj.chunkCount(); ++c) buildOccupancyChunk(obj, p->occ, p->occDims, bits, c);
+    p->emissive.assign(size_t(obj.chunkCount()), {});
+    const bool anyLight = anyLightMaterial(obj.palette());
+    if (anyLight)
+        for (int c = 0; c < obj.chunkCount(); ++c) {
+            p->emissive[size_t(c)] = scanEmissive(obj, c, true);
+            if (p->emissive[size_t(c)].count > 0.0f) ++p->emissiveCount;
+        }
+    obj.m_prepared = std::move(p);
+}
+
 void VoxelRenderer::updateEmissive(VoxelObject& obj, bool all) {
     GpuVolume& gpu = *obj.m_gpu;
     if (int(gpu.emissive.size()) != obj.chunkCount()) {
         gpu.emissive.assign(size_t(obj.chunkCount()), {});
         all = true;
     }
-    const auto& pal = obj.palette();
-    bool anyLightMaterial = false;
-    for (int i = 1; i < 256; ++i) anyLightMaterial |= pal.materials[size_t(i)] == Material::Light;
-
+    const bool anyLight = anyLightMaterial(obj.palette());
     auto scan = [&](int chunk) {
-        GpuVolume::EmissiveCluster c;
-        if (anyLightMaterial) {
-            const glm::ivec3 lo = obj.chunkMin(chunk), hi = obj.chunkMax(chunk);
-            glm::vec3 bmin(1e9f), bmax(-1e9f), open(0.0f);
-            for (int z = lo.z; z < hi.z; ++z)
-                for (int y = lo.y; y < hi.y; ++y)
-                    for (int x = lo.x; x < hi.x; ++x) {
-                        uint8_t v = obj.get({x, y, z});
-                        if (!v || pal.materials[v] != Material::Light) continue;
-                        glm::vec3 p = glm::vec3(x, y, z) + 0.5f;
-                        c.center += p;
-                        c.color += glm::pow(glm::vec3(pal.colors[v]) / 255.0f, glm::vec3(2.2f));
-                        c.count += 1.0f;
-                        bmin = glm::min(bmin, p);
-                        bmax = glm::max(bmax, p);
-                        // Which way does this light voxel face? Sum directions toward empty neighbours.
-                        static const glm::ivec3 kDirs[6] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
-                        for (const glm::ivec3& d : kDirs)
-                            if (!obj.get(glm::ivec3(x, y, z) + d)) open += glm::vec3(d);
-                    }
-            if (c.count > 0.0f) {
-                c.center /= c.count;
-                c.color /= c.count;
-                c.extent = glm::length(bmax - bmin) * 0.5f + 0.5f;
-                // A lamp flush with a wall would light the wall at a grazing angle only. Move the light
-                // one voxel out of the surface it faces, like a real bulb sitting in front of its socket.
-                if (glm::dot(open, open) > 1e-4f) c.center += glm::normalize(open);
-            }
-        }
+        const GpuVolume::EmissiveCluster c = scanEmissive(obj, chunk, anyLight);
         GpuVolume::EmissiveCluster& slot = gpu.emissive[size_t(chunk)];
         gpu.emissiveCount += (c.count > 0.0f ? 1 : 0) - (slot.count > 0.0f ? 1 : 0);
         slot = c;
@@ -308,7 +413,8 @@ void VoxelRenderer::updateEmissive(VoxelObject& obj, bool all) {
     if (all) {
         gpu.emissiveCount = 0;
         for (auto& e : gpu.emissive) e = {};
-        for (int c = 0; c < obj.chunkCount(); ++c) scan(c);
+        if (anyLight)
+            for (int c = 0; c < obj.chunkCount(); ++c) scan(c);
     } else {
         for (int c : obj.renderDirtyChunks()) scan(c);
     }
@@ -584,6 +690,8 @@ void VoxelRenderer::updateTileMask(const Camera& camera) {
     m_maskOrigin = glm::ivec2(glm::floor(glm::vec2(camera.position.x, camera.position.z) / ts)) - kTileMaskSize / 2;
     std::vector<uint8_t> mask(size_t(kTileMaskSize) * kTileMaskSize, 0);
     for (glm::ivec2 t : m_terrain->loadedTiles()) {
+        const VoxelObject* o = m_terrain->tileObject(t);
+        if (!o || !o->m_gpu) continue; // not uploaded yet (uploadBudgetMs): the far tile under it stays
         glm::ivec2 m = t - m_maskOrigin;
         if (m.x >= 0 && m.y >= 0 && m.x < kTileMaskSize && m.y < kTileMaskSize) mask[size_t(m.y) * kTileMaskSize + m.x] = 255;
     }
@@ -719,32 +827,40 @@ void VoxelRenderer::setLightingUniforms(Shader& s, const VoxelRenderSettings& st
 }
 
 void VoxelRenderer::upload(VoxelObject& obj) {
+    const auto t0 = std::chrono::steady_clock::now();
     const bool created = !obj.m_gpu;
     if (created) obj.m_gpu = std::make_unique<GpuVolume>(obj.dims());
     GpuVolume& gpu = *obj.m_gpu;
     ++gpu.version;
+    ++(created ? m_stats.uploadsNew : m_stats.uploadsEdited);
 
     if (obj.voxelsDirty()) {
         const glm::ivec3 d = obj.dims();
-        // Upload only the dirty chunks, reading them straight out of the full CPU array.
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, d.x);
-        glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, d.y);
-        for (int chunk : obj.renderDirtyChunks()) {
-            const glm::ivec3 min = obj.chunkMin(chunk);
-            const glm::ivec3 size = obj.chunkMax(chunk) - min;
-            glPixelStorei(GL_UNPACK_SKIP_PIXELS, min.x);
-            glPixelStorei(GL_UNPACK_SKIP_ROWS, min.y);
-            glPixelStorei(GL_UNPACK_SKIP_IMAGES, min.z);
-            glTextureSubImage3D(gpu.voxelTexture, 0, min.x, min.y, min.z, size.x, size.y, size.z,
-                                GL_RED_INTEGER, GL_UNSIGNED_BYTE, obj.data().data());
-            m_stats.bytesUploaded += size_t(size.x) * size.y * size.z;
+        if (int(obj.renderDirtyChunks().size()) == obj.chunkCount()) {
+            // Everything (a new volume): one upload instead of one per chunk.
+            glTextureSubImage3D(gpu.voxelTexture, 0, 0, 0, 0, d.x, d.y, d.z, GL_RED_INTEGER, GL_UNSIGNED_BYTE, obj.data().data());
+            m_stats.bytesUploaded += obj.data().size();
+        } else {
+            // Upload only the dirty chunks, reading them straight out of the full CPU array.
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, d.x);
+            glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, d.y);
+            for (int chunk : obj.renderDirtyChunks()) {
+                const glm::ivec3 min = obj.chunkMin(chunk);
+                const glm::ivec3 size = obj.chunkMax(chunk) - min;
+                glPixelStorei(GL_UNPACK_SKIP_PIXELS, min.x);
+                glPixelStorei(GL_UNPACK_SKIP_ROWS, min.y);
+                glPixelStorei(GL_UNPACK_SKIP_IMAGES, min.z);
+                glTextureSubImage3D(gpu.voxelTexture, 0, min.x, min.y, min.z, size.x, size.y, size.z,
+                                    GL_RED_INTEGER, GL_UNSIGNED_BYTE, obj.data().data());
+                m_stats.bytesUploaded += size_t(size.x) * size.y * size.z;
+            }
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
+            glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+            glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+            glPixelStorei(GL_UNPACK_SKIP_IMAGES, 0);
         }
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-        glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
-        glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-        glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
-        glPixelStorei(GL_UNPACK_SKIP_IMAGES, 0);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     }
     if (obj.paletteDirty()) {
@@ -764,8 +880,16 @@ void VoxelRenderer::upload(VoxelObject& obj) {
     const bool paletteChanged = obj.paletteDirty();
     // Occupancy: every chunk when the palette changed (glass flags), else just the edited chunks.
     if (created || paletteChanged || obj.voxelsDirty()) updateOccupancy(obj, created || paletteChanged);
-    updateEmissive(obj, paletteChanged || !obj.voxelsDirty());
+    const PreparedVolume* prep = obj.m_prepared.get();
+    if (created && prep && prep->contentVersion == obj.contentVersion() && int(prep->emissive.size()) == obj.chunkCount()) {
+        gpu.emissive = std::move(obj.m_prepared->emissive);
+        gpu.emissiveCount = prep->emissiveCount;
+    } else {
+        updateEmissive(obj, paletteChanged || !obj.voxelsDirty());
+    }
+    obj.m_prepared.reset();
     obj.clearDirty();
+    m_stats.uploadMs += std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
 // Bit 2 of the occupancy (kOccNearOpaque) over texels [lo, hi) of level l: this brick or one of
@@ -809,44 +933,17 @@ void VoxelRenderer::ensureNearOpaque(GpuVolume& gpu) {
 void VoxelRenderer::updateOccupancy(VoxelObject& obj, bool all) {
     const auto t0 = std::chrono::steady_clock::now();
     GpuVolume& gpu = *obj.m_gpu;
-    const glm::ivec3 d = obj.dims();
-    const uint8_t* vox = obj.data().data();
-    std::array<uint8_t, 256> bits; // per palette index: 1 = voxel, 3 = opaque voxel
-    bits[0] = 0;
-    for (size_t i = 1; i < 256; ++i) bits[i] = obj.palette().materials[i] == Material::Glass ? 1 : 3;
-
     const glm::ivec3 od[3] = {gpu.occLevelDims(0), gpu.occLevelDims(1), gpu.occLevelDims(2)};
-    auto at = [&](int l, glm::ivec3 c) -> uint8_t& { return gpu.occ[l][size_t(c.x + od[l].x * (c.y + od[l].y * c.z))]; };
-    // One 16^3 chunk = 4^3 texels of level 0, 2^3 of level 1, 1 of level 2.
-    auto build = [&](int chunk) {
-        const glm::ivec3 lo = obj.chunkMin(chunk), hi = obj.chunkMax(chunk);
-        const glm::ivec3 b0 = lo / 4;
-        uint8_t l0[4][4][4] = {};
-        for (int z = lo.z; z < hi.z; ++z)
-            for (int y = lo.y; y < hi.y; ++y) {
-                const uint8_t* row = vox + size_t(d.x) * (size_t(y) + size_t(d.y) * z);
-                uint8_t* dst = l0[(z - lo.z) >> 2][(y - lo.y) >> 2];
-                for (int x = lo.x; x < hi.x; ++x) dst[(x - lo.x) >> 2] |= bits[row[x]];
-            }
-        uint8_t l1[2][2][2] = {};
-        uint8_t l2 = 0;
-        for (int z = 0; z < 4; ++z)
-            for (int y = 0; y < 4; ++y)
-                for (int x = 0; x < 4; ++x) {
-                    const uint8_t v = l0[z][y][x];
-                    at(0, b0 + glm::ivec3(x, y, z)) = v;
-                    l1[z >> 1][y >> 1][x >> 1] |= v;
-                    l2 |= v;
-                }
-        for (int z = 0; z < 2; ++z)
-            for (int y = 0; y < 2; ++y)
-                for (int x = 0; x < 2; ++x) at(1, b0 / 2 + glm::ivec3(x, y, z)) = l1[z][y][x];
-        at(2, b0 / 4) = l2;
-    };
-
     const std::vector<int>& dirty = obj.renderDirtyChunks();
     const int count = all ? obj.chunkCount() : int(dirty.size());
-    for (int i = 0; i < count; ++i) build(all ? i : dirty[size_t(i)]);
+    PreparedVolume* prep = obj.m_prepared.get();
+    if (all && prep && prep->contentVersion == obj.contentVersion() && prep->occDims == gpu.occDims) {
+        for (int l = 0; l < GpuVolume::kOccLevels; ++l) gpu.occ[l] = std::move(prep->occ[l]); // built off this thread
+        ++m_stats.uploadsPrepared;
+    } else {
+        const auto bits = occupancyBits(obj.palette());
+        for (int i = 0; i < count; ++i) buildOccupancyChunk(obj, gpu.occ, gpu.occDims, bits, all ? i : dirty[size_t(i)]);
+    }
 
     // Bit 2 for the coarse depth pre-pass, only while it is on (see dilateNearOpaque).
     auto chunkRange = [&](int l, int c, glm::ivec3& lo, glm::ivec3& hi) {
@@ -900,6 +997,7 @@ void VoxelRenderer::updateOccupancy(VoxelObject& obj, bool all) {
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 
     const float ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    m_stats.occupancyMs += ms;
     const int role = int(obj.terrainRole) == 1 ? 1 : int(obj.terrainRole) == 2 ? 2 : 0;
     OccupancyTiming& tm = m_occTiming[size_t(role)];
     if (all) { tm.fullMs += ms; ++tm.fullBuilds; }
@@ -1188,8 +1286,31 @@ void VoxelRenderer::render(std::span<const std::unique_ptr<VoxelObject>> objects
     m_drawList.clear();
     for (const auto& o : objects) m_drawList.push_back(o.get());
     if (m_terrain) m_drawList.insert(m_drawList.end(), m_terrain->lodObjects().begin(), m_terrain->lodObjects().end());
-    for (VoxelObject* o : m_drawList)
-        if (o->solidCount() > 0 && (!o->m_gpu || o->voxelsDirty() || o->paletteDirty())) upload(*o);
+    {
+        // Edits to volumes already on the GPU go up now (they are on screen). New volumes go up
+        // nearest first within uploadBudgetMs, at least one a frame; the rest wait (not drawn yet).
+        std::vector<std::pair<float, VoxelObject*>> fresh;
+        for (VoxelObject* o : m_drawList) {
+            if (o->solidCount() == 0) continue;
+            if (!o->m_gpu) fresh.push_back({glm::length(o->position - camera.position) - glm::length(o->worldSize()) * 0.5f, o});
+            else if (o->voxelsDirty() || o->paletteDirty()) upload(*o);
+        }
+        std::sort(fresh.begin(), fresh.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        const auto start = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < fresh.size(); ++i) {
+            const float spent = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count();
+            if (i > 0 && s.uploadBudgetMs > 0.0f && spent >= s.uploadBudgetMs) {
+                m_stats.uploadsDeferred = int(fresh.size() - i);
+                break;
+            }
+            upload(*fresh[i].second);
+        }
+    }
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        m_stats.volumesDeleted = GpuVolume::collectRetired(0.5f);
+        m_stats.deleteMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
     m_stats.terrainLodDrawn = m_terrain ? int(m_terrain->lodObjects().size()) : 0;
     for (VoxelObject* o : m_drawList) {
         if (!o->m_gpu) continue;

@@ -91,6 +91,9 @@ struct VoxelRenderSettings {
     // default: with empty-space skipping the steps it saves are cheap, and it cost more than it saved.
     bool coarseDepth = false;
     int coarseDepthDiv = 4;
+    // New voxel volumes uploaded per frame: at most this many ms of CPU (0 = all at once). At least
+    // one goes up every frame; edits to volumes already on the GPU are never held back.
+    float uploadBudgetMs = 2.0f;
 };
 
 // A point light. Lights from Light-material voxels are added automatically by the renderer.
@@ -122,6 +125,11 @@ struct VoxelRenderStats {
     size_t occupancyBytes = 0;                   // empty-space skipping bricks of everything in the draw list
     int farObjectsCulled = 0;                    // far tiles left out of the main pass (cullHiddenFarTerrain)
     size_t coarseBytes = 0;                      // coarse depth pre-pass target
+    // CPU side of uploads this frame: time in upload() (voxels, occupancy, emissive), of which
+    // occupancy building; volumes created, edited, and new ones held back by uploadBudgetMs.
+    float uploadMs = 0.0f, occupancyMs = 0.0f;
+    int uploadsNew = 0, uploadsEdited = 0, uploadsDeferred = 0, uploadsPrepared = 0;
+    float deleteMs = 0.0f; int volumesDeleted = 0; // retired GPU volumes deleted this frame (GpuVolume::retire)
 
     // With VoxelRenderSettings::countFragments, per terrain role (0 objects, 1 near tiles, 2 far
     // tiles), this frame: kFragCount* below. Steps are DDA loop iterations.
@@ -165,6 +173,11 @@ public:
     // Draw this terrain's far voxel tiles too (nullptr = none). Its near tiles are ordinary
     // objects and come in through `objects`. The renderer doesn't own the terrain.
     void setTerrain(const Terrain* terrain) { m_terrain = terrain; }
+
+    // Builds the CPU side of the object's first upload (occupancy bricks, emissive clusters) now,
+    // on the calling thread (any thread: no GL calls), so render() only has to copy it to the GPU.
+    // Wasted, not wrong, if the object changes before it is uploaded.
+    static void prepare(VoxelObject& object);
 
     const VoxelRenderStats& stats() const { return m_stats; }
 

@@ -1,6 +1,7 @@
 #pragma once
 #include <glm/vec3.hpp>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace voxel {
@@ -10,9 +11,19 @@ namespace voxel {
 class GpuVolume {
 public:
     explicit GpuVolume(glm::ivec3 dims);
+    static glm::ivec3 occDimsFor(glm::ivec3 dims) { return (dims + 15) / 16 * 4; }
     ~GpuVolume();
     GpuVolume(const GpuVolume&) = delete;
     GpuVolume& operator=(const GpuVolume&) = delete;
+
+    // Deleting a volume's textures right away stalls the driver for a frame or so while frames
+    // still in flight use them (12-19 ms per near tile on a GTX 1660). retire() queues the volume
+    // instead; collectRetired() (once a frame, GL thread) deletes those queued at least kRetireFrames
+    // frames ago, within budgetMs (at least one), or all of them with all = true.
+    static constexpr uint32_t kRetireFrames = 4;
+    static void retire(std::unique_ptr<GpuVolume> volume);
+    static int collectRetired(float budgetMs, bool all = false);
+    static size_t retiredCount();
 
     unsigned voxelTexture = 0;
     unsigned paletteTexture = 0;
@@ -45,6 +56,16 @@ public:
     };
     std::vector<EmissiveCluster> emissive;
     int emissiveCount = 0; // chunks with count > 0
+};
+
+// The CPU side of a GpuVolume's first upload (occupancy levels and emissive clusters), built on
+// any thread by VoxelRenderer::prepare so the upload itself only copies data to the GPU.
+struct PreparedVolume {
+    uint32_t contentVersion = 0; // VoxelObject::contentVersion() it was built from
+    glm::ivec3 occDims{0};
+    std::vector<uint8_t> occ[GpuVolume::kOccLevels];
+    std::vector<GpuVolume::EmissiveCluster> emissive;
+    int emissiveCount = 0;
 };
 
 } // namespace voxel

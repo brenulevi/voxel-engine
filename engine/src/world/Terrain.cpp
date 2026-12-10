@@ -1,5 +1,6 @@
 #include "voxel/world/Terrain.h"
 #include "voxel/world/Scene.h"
+#include "voxel/render/VoxelRenderer.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -224,14 +225,17 @@ Terrain::Terrain(std::shared_ptr<TerrainMap> map, const TerrainSettings& s)
 Terrain::~Terrain() {
     // Background jobs reference the generator and map; let them finish first.
     m_pending.clear();
+    m_ready.clear();
     m_lodPending.clear();
     m_discardTiles.clear();
     m_discardLod.clear();
+    m_discardObjects.clear();
 }
 
 void Terrain::reset() {
     m_pending.clear(); // waits for running jobs
     m_discardTiles.clear();
+    m_ready.clear();
     m_loaded.clear();
     m_edits.clear();
     m_stale.clear();
@@ -265,18 +269,48 @@ bool Terrain::tileInMap(glm::ivec2 tile, float size) const {
     return a.x < hi.x && a.y < hi.y && b.x > lo.x && b.y > lo.y;
 }
 
-void Terrain::addTile(Scene& scene, glm::ivec2 tile, VoxelObject&& object, size_t generatedSolid) {
+// On the worker that made the tile (ahead = true): everything that doesn't need the scene or GL.
+void Terrain::prepareTile(TileResult& r, bool ahead) const {
+    if (!ahead || r.object.solidCount() == 0) return;
+    const auto t0 = Clock::now();
+    VoxelObject& o = r.object;
+    o.connectivity.rebuild(o, o.takeCollisionDirtyChunks()); // Scene::add then finds nothing left to label
+    r.shape = PhysicsWorld::buildVoxelShape(o);
+    VoxelRenderer::prepare(o);
+    r.prepareMs = std::chrono::duration<float, std::milli>(Clock::now() - t0).count();
+}
+
+void Terrain::addTile(Scene& scene, glm::ivec2 tile, TileResult&& r) {
     auto t0 = Clock::now();
-    if (object.solidCount() == 0) return;
-    VoxelObject& o = scene.add(std::move(object), BodyType::Static);
-    m_loaded[key(tile)] = {&o, generatedSolid == 0 ? o.solidCount() : generatedSolid, o.solidCount()};
-    m_stats.lastAddMs = std::chrono::duration<float, std::milli>(Clock::now() - t0).count();
+    if (r.object.solidCount() == 0) return;
+    VoxelObject& o = scene.add(std::move(r.object), BodyType::Static, r.shape);
+    m_loaded[key(tile)] = {&o, r.generatedSolid == 0 ? o.solidCount() : r.generatedSolid, o.solidCount()};
+    const float ms = std::chrono::duration<float, std::milli>(Clock::now() - t0).count();
+    m_stats.lastAddMs = ms;
+    m_stats.addMs += ms;
+    m_stats.addConnectivityMs += scene.stats().lastAddConnectivityMs;
+    m_stats.addBodyMs += scene.stats().lastAddBodyMs;
+    m_stats.workerGenMs = r.genMs;
+    m_stats.workerPrepareMs = r.prepareMs;
+    ++m_stats.tilesAdded;
 }
 
 void Terrain::dropFinishedDiscards() {
     using namespace std::chrono_literals;
     std::erase_if(m_discardTiles, [](auto& f) { return f.wait_for(0s) == std::future_status::ready; });
     std::erase_if(m_discardLod, [](auto& f) { return f.wait_for(0s) == std::future_status::ready; });
+    std::erase_if(m_discardObjects, [](auto& f) { return f.wait_for(0s) == std::future_status::ready; });
+}
+
+void Terrain::discardLater(std::unique_ptr<VoxelObject> object, std::shared_ptr<void> physicsShape) {
+    if (!object && !physicsShape) return;
+    const auto t0 = Clock::now();
+    if (object) object->releaseGpu();
+    m_stats.gpuReleaseMs += std::chrono::duration<float, std::milli>(Clock::now() - t0).count();
+    m_discardObjects.push_back(std::async(std::launch::async, [o = std::move(object), s = std::move(physicsShape)]() mutable {
+        o.reset();
+        s.reset();
+    }));
 }
 
 void Terrain::handleEdits(Scene& scene) {
@@ -308,6 +342,7 @@ void Terrain::handleEdits(Scene& scene) {
 
 void Terrain::update(Scene& scene, glm::vec3 focus) {
     using namespace std::chrono_literals;
+    const auto tUpdate = Clock::now();
     const float ts = tileSize();
     const glm::vec2 f(focus.x, focus.z);
     float altitude;
@@ -317,12 +352,35 @@ void Terrain::update(Scene& scene, glm::vec3 focus) {
     }
     m_focus = f;
     m_altitude = altitude;
-    auto dist = [&](glm::ivec2 t) {
-        const glm::vec2 d = (glm::vec2(t) + 0.5f) * ts - f;
+    const auto now = Clock::now();
+    m_stats.tilesAdded = m_stats.tilesRemoved = 0;
+    m_stats.addMs = m_stats.addConnectivityMs = m_stats.addBodyMs = m_stats.removeMs = m_stats.lodMs = 0.0f;
+    m_stats.lodSelectMs = m_stats.lodSwapMs = m_stats.lodLaunchMs = m_stats.gpuReleaseMs = 0.0f;
+
+    // Focus velocity, smoothed, for prefetching ahead. A jump (teleport) resets it.
+    if (m_haveFocus) {
+        const float dt = std::chrono::duration<float>(now - m_prevTime).count();
+        const glm::vec2 step = f - m_prevFocus;
+        if (glm::length(step) > 50.0f) m_velocity = glm::vec2(0.0f);
+        else if (dt > 1e-4f) m_velocity = glm::mix(m_velocity, step / dt, std::min(1.0f, dt * 4.0f));
+    }
+    m_prevFocus = f;
+    m_prevTime = now;
+    m_haveFocus = true;
+    m_stats.velocity = m_velocity;
+    // Where the focus will be in prefetchSeconds (at most half the near radius away).
+    glm::vec2 ahead = m_velocity * std::max(m_settings.prefetchSeconds, 0.0f);
+    if (glm::length(ahead) > m_settings.nearRadius * 0.5f) ahead *= m_settings.nearRadius * 0.5f / glm::length(ahead);
+    const glm::vec2 fAhead = f + ahead;
+    const bool prefetch = glm::dot(ahead, ahead) > 0.25f; // moving at least 0.5 m in that time
+
+    auto distTo = [&](glm::ivec2 t, glm::vec2 p) {
+        const glm::vec2 d = (glm::vec2(t) + 0.5f) * ts - p;
         return std::sqrt(glm::dot(d, d) + altitude * altitude);
     };
+    auto dist = [&](glm::ivec2 t) { return distTo(t, f); };
+    auto wantedAhead = [&](glm::ivec2 t) { return prefetch && distTo(t, fAhead) <= m_settings.nearRadius; };
     const float keepRadius = m_settings.nearRadius + ts; // a little hysteresis
-    const auto now = Clock::now();
 
     dropFinishedDiscards();
     handleEdits(scene);
@@ -331,84 +389,141 @@ void Terrain::update(Scene& scene, glm::vec3 focus) {
     });
 
     // 1. Tiles out of range go (remembering damage); tiles that vanished from the scene are forgotten.
-    for (auto it = m_loaded.begin(); it != m_loaded.end();) {
-        VoxelObject* o = it->second.object;
-        const bool exists = scene.contains(o);
-        if (exists && dist(unkey(it->first)) <= keepRadius) {
-            // Damaged since the far tiles last looked: rebuild the far tiles over it.
-            if (o->solidCount() != it->second.lastSolid) {
-                it->second.lastSolid = o->solidCount();
-                const glm::vec2 a = glm::vec2(unkey(it->first)) * ts;
-                markLodDirty(a, a + ts);
+    {
+        const auto t0 = Clock::now();
+        for (auto it = m_loaded.begin(); it != m_loaded.end();) {
+            VoxelObject* o = it->second.object;
+            const bool exists = scene.contains(o);
+            if (exists && dist(unkey(it->first)) <= keepRadius) {
+                // Damaged since the far tiles last looked: rebuild the far tiles over it.
+                if (o->solidCount() != it->second.lastSolid) {
+                    it->second.lastSolid = o->solidCount();
+                    const glm::vec2 a = glm::vec2(unkey(it->first)) * ts;
+                    markLodDirty(a, a + ts);
+                }
+                ++it;
+                continue;
             }
-            ++it;
-            continue;
+            if (exists) {
+                if (o->solidCount() != it->second.generatedSolid)
+                    m_edits[it->first] = {o->dims(), o->position, std::make_shared<const std::vector<uint8_t>>(o->data())};
+                std::shared_ptr<void> shape;
+                auto owned = scene.release(o, &shape);
+                discardLater(std::move(owned), std::move(shape));
+                ++m_stats.tilesRemoved;
+            }
+            it = m_loaded.erase(it);
         }
-        if (exists) {
-            if (o->solidCount() != it->second.generatedSolid)
-                m_edits[it->first] = {o->dims(), o->position, std::make_shared<const std::vector<uint8_t>>(o->data())};
-            scene.remove(o);
-        }
-        it = m_loaded.erase(it);
+        m_stats.removeMs = std::chrono::duration<float, std::milli>(Clock::now() - t0).count();
     }
 
-    // 2. Add finished tiles, a few per frame (scene + physics setup runs on this thread).
-    int added = 0;
+    // 2. Finished jobs move to the ready pool; ready tiles nobody wants any more are dropped.
     for (auto it = m_pending.begin(); it != m_pending.end();) {
         if (it->second.wait_for(0s) != std::future_status::ready) { ++it; continue; }
-        const glm::ivec2 t = unkey(it->first);
-        if (dist(t) > keepRadius) { it = m_pending.erase(it); continue; }
-        if (added >= m_settings.maxTilesAddedPerFrame) { ++it; continue; }
-        addTile(scene, t, it->second.get(), 0);
-        ++added;
+        m_ready.insert_or_assign(it->first, it->second.get());
         it = m_pending.erase(it);
     }
+    std::erase_if(m_ready, [&](const auto& kv) {
+        const glm::ivec2 t = unkey(kv.first);
+        return dist(t) > keepRadius && !wantedAhead(t);
+    });
 
-    // 3. Ask for missing tiles, nearest first.
-    const int r = int(std::ceil(m_settings.nearRadius / ts)) + 1;
+    // 3. Add ready tiles that are within range, nearest first: up to addBudgetMs of main-thread time
+    //    (at least one tile a frame), or maxTilesAddedPerFrame tiles when there's no budget.
+    {
+        std::vector<std::pair<float, uint64_t>> due;
+        for (const auto& [k, r] : m_ready) {
+            const float d = dist(unkey(k));
+            if (d <= m_settings.nearRadius) due.push_back({d, k});
+        }
+        std::sort(due.begin(), due.end());
+        const auto start = Clock::now();
+        int added = 0;
+        for (const auto& [d, k] : due) {
+            if (m_settings.addBudgetMs > 0.0f) {
+                if (added > 0 && std::chrono::duration<float, std::milli>(Clock::now() - start).count() >= m_settings.addBudgetMs) break;
+            } else if (added >= m_settings.maxTilesAddedPerFrame) {
+                break;
+            }
+            auto it = m_ready.find(k);
+            addTile(scene, unkey(k), std::move(it->second));
+            m_ready.erase(it);
+            ++added;
+        }
+    }
+
+    // 4. Ask for missing tiles: those within range, nearest first, then those where the focus is going.
+    const int r = int(std::ceil((m_settings.nearRadius + glm::length(ahead)) / ts)) + 1;
     const glm::ivec2 c(int(std::floor(f.x / ts)), int(std::floor(f.y / ts)));
     std::vector<std::pair<float, glm::ivec2>> want;
+    int aheadOnly = 0;
     for (int dz = -r; dz <= r; ++dz)
         for (int dx = -r; dx <= r; ++dx) {
             const glm::ivec2 t = c + glm::ivec2(dx, dz);
             const float d = dist(t);
-            if (d > m_settings.nearRadius || !tileInMap(t, ts)) continue;
+            const bool inRange = d <= m_settings.nearRadius;
+            if ((!inRange && !wantedAhead(t)) || !tileInMap(t, ts)) continue;
             const uint64_t k = key(t);
-            if (m_loaded.count(k) || m_pending.count(k) || m_stale.count(k)) continue;
+            if (m_loaded.count(k) || m_pending.count(k) || m_ready.count(k) || m_stale.count(k)) continue;
+            aheadOnly += inRange ? 0 : 1;
             want.push_back({d, t});
         }
     std::sort(want.begin(), want.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    const bool ahead2 = m_settings.prepareInBackground; // do the add work on the worker too
     for (const auto& [d, t] : want) {
+        if (int(m_pending.size()) >= m_settings.maxTilesGenerating) break;
         const uint64_t k = key(t);
         if (auto e = m_edits.find(k); e != m_edits.end()) {
-            if (added >= m_settings.maxTilesAddedPerFrame) continue;
-            VoxelObject o(e->second.dims, m_settings.voxelSize);
-            o.name = "terrain " + std::to_string(t.x) + "," + std::to_string(t.y) + " (damaged)";
-            o.setPalette(TerrainGenerator::palette());
-            o.setData(*e->second.voxels);
-            o.position = e->second.position;
-            o.smoothNormals = m_settings.smoothShading;
-            o.terrainRole = VoxelObject::TerrainRole::Near;
+            // A damaged tile coming back: rebuilt from its remembered voxels, also in the background.
+            Edited ed = e->second;
             m_edits.erase(e);
-            addTile(scene, t, std::move(o), std::numeric_limits<size_t>::max());
-            ++added;
+            const float vs = m_settings.voxelSize;
+            const bool smooth = m_settings.smoothShading;
+            m_pending.emplace(k, std::async(std::launch::async, [this, t, ed, vs, smooth, ahead2] {
+                const auto t0 = Clock::now();
+                TileResult res;
+                res.object = VoxelObject(ed.dims, vs);
+                VoxelObject& o = res.object;
+                o.name = "terrain " + std::to_string(t.x) + "," + std::to_string(t.y) + " (damaged)";
+                o.setPalette(TerrainGenerator::palette());
+                o.setData(*ed.voxels);
+                o.position = ed.position;
+                o.smoothNormals = smooth;
+                o.terrainRole = VoxelObject::TerrainRole::Near;
+                res.generatedSolid = std::numeric_limits<size_t>::max();
+                res.genMs = std::chrono::duration<float, std::milli>(Clock::now() - t0).count();
+                prepareTile(res, ahead2);
+                return res;
+            }));
             continue;
         }
-        if (int(m_pending.size()) >= m_settings.maxTilesGenerating) break;
-        m_pending.emplace(k, std::async(std::launch::async, [this, t] { return m_generator.generateTile(t); }));
+        m_pending.emplace(k, std::async(std::launch::async, [this, t, ahead2] {
+            const auto t0 = Clock::now();
+            TileResult res;
+            res.object = m_generator.generateTile(t);
+            res.genMs = std::chrono::duration<float, std::milli>(Clock::now() - t0).count();
+            prepareTile(res, ahead2);
+            return res;
+        }));
     }
 
-    updateLod(focus);
+    {
+        const auto t0 = Clock::now();
+        updateLod(focus);
+        m_stats.lodMs = std::chrono::duration<float, std::milli>(Clock::now() - t0).count();
+    }
 
     m_stats.loadedTiles = int(m_loaded.size());
     m_stats.generatingTiles = int(m_pending.size());
+    m_stats.readyTiles = int(m_ready.size());
+    m_stats.prefetching = aheadOnly;
     m_stats.editedTiles = int(m_edits.size());
     m_stats.lodTiles = int(m_lod.size());
     m_lodObjects.clear();
     for (auto& [k, t] : m_lod)
         if (t.object && t.object->solidCount() > 0) m_lodObjects.push_back(t.object.get());
+    m_stats.updateMs = std::chrono::duration<float, std::milli>(Clock::now() - tUpdate).count();
 }
-
 std::vector<TerrainGenerator::Damage> Terrain::damageFor(uint64_t k) const {
     std::vector<TerrainGenerator::Damage> out;
     if ((1 << lodLevel(k)) > m_settings.tileVoxels) return out; // far voxels bigger than a near tile
@@ -464,6 +579,7 @@ void Terrain::updateLod(glm::vec3 focus) {
     int top = 1;
     const glm::vec2 extent = m_map->size();
     while (top < kMaxLodLevel && lodTileSize(top) * 3.0f < std::max(extent.x, extent.y)) ++top;
+    const auto tSel = Clock::now();
     std::vector<uint64_t> want;
     {
         const float size = lodTileSize(top);
@@ -482,6 +598,8 @@ void Terrain::updateLod(glm::vec3 focus) {
         return x.min.x < y.max.x && y.min.x < x.max.x && x.min.y < y.max.y && y.min.y < x.max.y;
     };
     auto isReady = [&](uint64_t k) { return m_lod.count(k) || m_lodReady.count(k); };
+    m_stats.lodSelectMs = std::chrono::duration<float, std::milli>(Clock::now() - tSel).count();
+    const auto tLaunch0 = Clock::now();
 
     // 2. Map edits and damage: regenerate the far tiles over them (keeping the old tile until the
     //    new one is ready), at most ten times a second.
@@ -497,8 +615,11 @@ void Terrain::updateLod(glm::vec3 focus) {
     auto launch = [&](uint64_t k) {
         const int level = lodLevel(k);
         const glm::ivec2 c = lodCoord(k);
-        m_lodPending.emplace(k, std::async(std::launch::async, [this, level, c, damage = damageFor(k)] {
-            return m_generator.generateLod(level, c, damage);
+        const bool ahead = m_settings.prepareInBackground;
+        m_lodPending.emplace(k, std::async(std::launch::async, [this, level, c, ahead, damage = damageFor(k)] {
+            VoxelObject o = m_generator.generateLod(level, c, damage);
+            if (ahead && o.solidCount() > 0) VoxelRenderer::prepare(o); // occupancy bricks off the main thread
+            return o;
         }));
     };
     if (!m_lodDirty.empty() && std::chrono::duration<float>(Clock::now() - m_lastLodRegen).count() > 0.1f) {
@@ -511,18 +632,28 @@ void Terrain::updateLod(glm::vec3 focus) {
         m_lastLodRegen = Clock::now();
     }
 
+    const auto tSwap = Clock::now();
+    m_stats.lodLaunchMs = std::chrono::duration<float, std::milli>(tSwap - tLaunch0).count();
     // 3. Collect finished tiles.
     for (auto it = m_lodPending.begin(); it != m_lodPending.end();) {
         if (it->second.wait_for(0s) != std::future_status::ready) { ++it; continue; }
         const uint64_t k = it->first;
         auto object = std::make_unique<VoxelObject>(it->second.get());
         it = m_lodPending.erase(it);
-        if (!wanted.count(k)) continue;
+        if (!wanted.count(k)) { discardLater(std::move(object)); continue; }
         LodTile tile{lodCoord(k), lodLevel(k), std::move(object)};
-        if (auto shown = m_lod.find(k); shown != m_lod.end()) shown->second = std::move(tile); // edited
-        else m_lodReady[k] = std::move(tile);
+        if (auto shown = m_lod.find(k); shown != m_lod.end()) { // edited
+            discardLater(std::move(shown->second.object));
+            shown->second = std::move(tile);
+        } else {
+            m_lodReady[k] = std::move(tile);
+        }
     }
-    std::erase_if(m_lodReady, [&](const auto& kv) { return !wanted.count(kv.first); });
+    std::erase_if(m_lodReady, [&](auto& kv) {
+        if (wanted.count(kv.first)) return false;
+        discardLater(std::move(kv.second.object));
+        return true;
+    });
 
     // 4. Swap tiles. A shown tile that's no longer wanted stays while any wanted tile over it is
     //    still generating; a ready tile waits while it's under such a tile. So the ground never
@@ -538,6 +669,7 @@ void Terrain::updateLod(glm::vec3 focus) {
             kept.push_back(k);
             ++it;
         } else {
+            discardLater(std::move(it->second.object));
             it = m_lod.erase(it);
         }
     }
@@ -550,6 +682,8 @@ void Terrain::updateLod(glm::vec3 focus) {
         it = m_lodReady.erase(it);
     }
 
+    const auto tSwapEnd = Clock::now();
+    m_stats.lodSwapMs = std::chrono::duration<float, std::milli>(tSwapEnd - tSwap).count();
     // 5. Start the missing tiles, nearest first.
     std::vector<std::pair<float, uint64_t>> missing;
     for (uint64_t k : want)
@@ -559,6 +693,7 @@ void Terrain::updateLod(glm::vec3 focus) {
         if (int(m_lodPending.size()) >= m_settings.maxLodGenerating) break;
         launch(k);
     }
+    m_stats.lodLaunchMs += std::chrono::duration<float, std::milli>(Clock::now() - tSwapEnd).count();
     m_stats.lodGenerating = int(m_lodPending.size());
 }
 

@@ -32,6 +32,7 @@ VoxelObject::VoxelObject(glm::ivec3 dims, float voxelSize)
 }
 
 VoxelObject::~VoxelObject() = default;
+void VoxelObject::releaseGpu() { GpuVolume::retire(std::move(m_gpu)); }
 VoxelObject::VoxelObject(VoxelObject&&) noexcept = default;
 VoxelObject& VoxelObject::operator=(VoxelObject&&) noexcept = default;
 
@@ -77,6 +78,7 @@ void VoxelObject::fillBox(glm::ivec3 min, glm::ivec3 max, uint8_t value) {
 void VoxelObject::setPalette(const Palette& p) {
     m_palette = p;
     m_paletteDirty = true;
+    ++m_contentVersion;
 }
 
 glm::mat4 VoxelObject::makeLocalToWorld(glm::vec3 position, glm::quat rotation, float voxelSize, glm::ivec3 dims) {
@@ -187,6 +189,7 @@ glm::ivec3 VoxelObject::chunkCoord(int index) const {
 
 void VoxelObject::markDirty(glm::ivec3 min, glm::ivec3 max) {
     if (glm::any(glm::greaterThanEqual(min, max))) return;
+    ++m_contentVersion;
     // Chunk range touched by voxels [min, max).
     glm::ivec3 c0 = glm::max(min / kChunkSize, glm::ivec3(0));
     glm::ivec3 c1 = glm::min((max - 1) / kChunkSize, m_chunkDims - 1);

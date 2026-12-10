@@ -11,12 +11,26 @@ Scene::Scene() = default;
 Scene::~Scene() { clear(); }
 
 VoxelObject& Scene::add(VoxelObject&& object, BodyType type, glm::vec3 lin, glm::vec3 ang) {
+    return add(std::move(object), type, lin, ang, nullptr);
+}
+
+VoxelObject& Scene::add(VoxelObject&& object, BodyType type, const VoxelShapeRef& shape) {
+    return add(std::move(object), type, glm::vec3(0.0f), glm::vec3(0.0f), shape);
+}
+
+VoxelObject& Scene::add(VoxelObject&& object, BodyType type, glm::vec3 lin, glm::vec3 ang, const VoxelShapeRef& shape) {
+    using Clock = std::chrono::steady_clock;
     auto obj = std::make_unique<VoxelObject>(std::move(object));
     obj->dynamic = type == BodyType::Dynamic;
     obj->prevPosition = obj->position;
     obj->prevRotation = obj->rotation;
-    obj->connectivity.rebuild(*obj, obj->takeCollisionDirtyChunks()); // first call labels every chunk
-    obj->physicsBody = m_physics.createVoxelBody(*obj, type, lin, ang);
+    const auto t0 = Clock::now();
+    // The first call labels every chunk; when it was done ahead, nothing is left dirty and this is free.
+    obj->connectivity.rebuild(*obj, obj->takeCollisionDirtyChunks());
+    const auto t1 = Clock::now();
+    obj->physicsBody = m_physics.createVoxelBody(*obj, type, lin, ang, shape);
+    m_stats.lastAddConnectivityMs = std::chrono::duration<float, std::milli>(t1 - t0).count();
+    m_stats.lastAddBodyMs = std::chrono::duration<float, std::milli>(Clock::now() - t1).count();
     m_objects.push_back(std::move(obj));
     return *m_objects.back();
 }
@@ -24,6 +38,19 @@ VoxelObject& Scene::add(VoxelObject&& object, BodyType type, glm::vec3 lin, glm:
 void Scene::removeAt(size_t i) {
     m_physics.removeBody(m_objects[i]->physicsBody);
     m_objects.erase(m_objects.begin() + std::ptrdiff_t(i));
+}
+
+std::unique_ptr<VoxelObject> Scene::release(const VoxelObject* object, std::shared_ptr<void>* physicsShape) {
+    for (size_t i = 0; i < m_objects.size(); ++i)
+        if (m_objects[i].get() == object) {
+            auto shape = m_physics.removeBody(m_objects[i]->physicsBody);
+            if (physicsShape) *physicsShape = std::move(shape);
+            std::unique_ptr<VoxelObject> out = std::move(m_objects[i]);
+            out->physicsBody = kInvalidBody;
+            m_objects.erase(m_objects.begin() + std::ptrdiff_t(i));
+            return out;
+        }
+    return nullptr;
 }
 
 bool Scene::remove(const VoxelObject* object) {
