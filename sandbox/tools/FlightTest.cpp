@@ -1,6 +1,6 @@
 // Headless flight-model checks: no window, just the Scene, Jolt and the airplane.
 //   flighttest            all scenarios
-//   flighttest <name>     one of: trim, takeoff, stall, roll, damage
+//   flighttest <name>     one of: trim, takeoff, stall, roll, damage, aim, climb
 #include "voxel/vehicles/Airplane.h"
 #include "voxel/world/Scene.h"
 #include <cmath>
@@ -98,6 +98,28 @@ void roll() {
     }, 2.0f);
 }
 
+void aim() {
+    std::puts("== mouse aim: 90 deg right and 15 deg up, then 30 deg down, then straight back ==");
+    Sim s({0, 600, 0}, 50.0f, 0.8f);
+    auto dir = [](float yawDeg, float pitchDeg) {
+        const float y = glm::radians(yawDeg), p = glm::radians(pitchDeg);
+        return glm::vec3(std::sin(y) * std::cos(p), std::sin(p), -std::cos(y) * std::cos(p));
+    };
+    s.airplane->aim = dir(90, 15);
+    s.run(12.0f, nullptr, 1.0f);
+    s.airplane->aim = dir(90, -30);
+    s.run(8.0f, nullptr, 1.0f);
+    s.airplane->aim = dir(0, 0);
+    s.run(15.0f, nullptr, 1.0f);
+}
+
+void climb() {
+    std::puts("== climb: full throttle, aim 10 deg up, from 100 m ==");
+    Sim s({0, 100, 0}, 45.0f, 1.0f);
+    s.airplane->aim = glm::normalize(glm::vec3(0, std::sin(0.17f), -1));
+    s.run(300.0f, nullptr, 20.0f);
+}
+
 void damage() {
     std::puts("== damage: blast the left outer wing off in level flight ==");
     Sim s({0, 600, 0}, 50.0f, 0.7f);
@@ -117,4 +139,6 @@ int main(int argc, char** argv) {
     if (want("stall")) stall();
     if (want("roll")) roll();
     if (want("damage")) damage();
+    if (want("aim")) aim();
+    if (want("climb")) climb();
 }

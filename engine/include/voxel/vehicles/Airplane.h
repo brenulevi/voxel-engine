@@ -1,6 +1,7 @@
 #pragma once
 #include "voxel/world/VoxelObject.h"
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 #include <glm/glm.hpp>
@@ -98,6 +99,7 @@ struct AirplaneTelemetry {
     int wheelsOnGround = 0;
     bool stalled = false;          // a wing panel is past its stall angle
     float lastImpact = 0.0f;       // m/s of speed lost in the last hard hit
+    glm::vec3 angularVelocity{0.0f}; // rad/s in body space (x: pitch up, y: yaw left, z: roll left)
     float engineHealth = 1.0f;     // fraction of engine voxels left
     float wingHealth = 1.0f;       // fraction of wing panel voxels left (all panels)
 };
@@ -108,7 +110,7 @@ struct AirplaneModel {
     AirplaneSpec spec;
 };
 
-// A small single-engine low-wing trainer (about 8 m long, 10 m span, 1050 kg, 160 hp).
+// A small single-engine low-wing sport trainer (about 8 m long, 10 m span, 1000 kg, 300 hp).
 // The wing is placed for a stable static margin from the voxels' actual center of mass, and the
 // stabilizer's incidence trims it for level flight near cruise speed.
 AirplaneModel buildTrainerAirplane();
@@ -128,6 +130,21 @@ public:
     void fixedUpdate(Scene& scene, VoxelObject& object, float dt, const GroundHeightFn& groundHeight = {});
 
     AirplaneControls controls;       // what the pilot asks for
+
+    // Mouse aim (War Thunder style): a world direction the pilot wants to fly towards. When set, an
+    // "instructor" works stick and rudder every step to turn the nose there: it banks into the turn
+    // and pulls, levels the wings once the nose is on target, and eases off near the stall. Axes of
+    // `controls` that are held (not zero, e.g. keys) override the instructor on that axis.
+    std::optional<glm::vec3> aim;
+    struct Instructor {
+        float pitchGain = 3.0f, pitchDamping = 0.9f;
+        float rollGain = 1.8f, rollDamping = 0.7f;
+        float maxBank = 1.2f;       // rad (70 deg)
+        float yawGain = 2.0f, yawDamping = 0.6f;
+        float maxAlpha = 0.19f;     // rad: pulls no harder than this angle of attack (stall is ~0.26)
+        float levelBelow = 0.02f;   // rad off the nose (sideways) where it starts leveling the wings instead of banking
+    } instructor;
+    const AirplaneControls& lastInputs() const { return m_inputs; } // stick and rudder used, after the instructor
     const AirplaneControls& surfaces() const { return m_actual; } // after control surface travel time
     const AirplaneTelemetry& telemetry() const { return m_telemetry; }
     const AirplaneSpec& spec() const { return m_spec; }
@@ -147,6 +164,8 @@ private:
     bool m_hasPrev = false;
     float m_crashCooldown = 0.0f;
     void updateDamage(Scene& scene, VoxelObject& object);
+    AirplaneControls steer(glm::quat rotation, glm::vec3 angularVelocityLocal, float bodyAlpha) const;
+    AirplaneControls m_inputs;
     uint32_t m_massVersion = 0;      // object content version the mass and health were set for
     size_t m_fullSolidCount = 0;
     std::vector<int> m_surfaceFull;  // voxels each surface had when attached

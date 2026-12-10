@@ -46,8 +46,12 @@ Use `release` instead of `debug` for an optimized build. Debug builds enable Ope
 The player is an airplane: it starts on a runway next to the start area (leveled and painted into
 the terrain map when the map is ready), with a chase camera.
 
-- W/S (or Up/Down) pitch, A/D (or Left/Right) roll, Q/E rudder, Shift/Ctrl throttle up/down
-- B or Space brakes, F flaps (up, half, full), mouse looks around the airplane, scroll zooms, C recenters
+- Mouse aim (default, like War Thunder): move the mouse to put the circle where you want to go; the
+  airplane banks, pulls and levels off to fly there (the cross is where its nose points, red when
+  stalled). Hold C to look around without moving the aim. Scroll zooms the camera
+- Shift/Ctrl throttle up/down, B or Space brakes, F flaps (up, half, full)
+- W/S (or Up/Down) pitch, A/D (or Left/Right) roll, Q/E rudder: override the mouse on that axis
+- M switches to direct keyboard flying with a chase camera that banks with the airplane
 - H puts the airplane back on the runway, G spawns it in the air ahead of the camera
 - V switches to the free fly camera (a debug mode; the controls below apply there) and back
 
@@ -85,13 +89,18 @@ step it applies forces to the Jolt body; Jolt integrates them, and collisions ar
   lift or thrust in proportion, so a plane missing a wing rolls over and falls. Hard impacts blast
   the airplane and what it hit.
 
-`buildTrainerAirplane()` makes a 1050 kg, 160 hp low-wing trainer (8 m long, 10 m span). It places
-the wing from the voxels' actual center of mass for a 12% static margin and sets the stabilizer
-incidence that trims it hands-off near 50 m/s. It takes off at about 28 m/s after a ~200 m roll,
-climbs about 1000 ft/min and cruises near 55 m/s.
+- **Mouse aim.** Set `Airplane::aim` to a world direction and an instructor works the stick and
+  rudder each step: it banks towards a target off to the side (up to 70 degrees, more to reverse),
+  pulls it onto the nose, levels the wings when it is there, and never pulls past an angle of
+  attack a bit under the stall. Held keys override it per axis.
 
-`build/<preset>/sandbox/flighttest [trim|takeoff|stall|roll|damage]` runs the flight model without a
-window and prints the flight, for tuning.
+`buildTrainerAirplane()` makes a 1000 kg, 300 hp low-wing sport trainer (8 m long, 10 m span). It
+places the wing from the voxels' actual center of mass for a 12% static margin and sets the
+stabilizer incidence that trims it hands-off near 50 m/s. It takes off after about 10 s, climbs
+about 10 m/s (cloud base at 900 m in about 80 s) and turns 90 degrees in about 4 s with mouse aim.
+
+`build/<preset>/sandbox/flighttest [trim|takeoff|stall|roll|damage|aim|climb]` runs the flight model without a
+window and prints the flight, for tuning (also `aim` and `climb`).
 
 ## Engine loop
 

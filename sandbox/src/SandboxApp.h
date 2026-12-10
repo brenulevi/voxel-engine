@@ -73,6 +73,15 @@ private:
     double m_lastOrbitInput = 0.0;
     double m_frameDt = 1.0 / 60.0;
     bool m_autopilot = false; // test pilot for unattended runs (PLANE_AUTO=1)
+    // Mouse aim (default): the mouse moves an aim point (yaw/pitch in the world, like the camera's),
+    // the camera looks along it, and the airplane's instructor flies towards it. Hold C to look
+    // around without moving the aim. M switches to direct keyboard flying with the chase camera.
+    bool m_mouseAim = true;
+    float m_aimYaw = 0.0f, m_aimPitch = 0.0f;
+    bool m_freeLook = false;
+    glm::vec3 aimDirection() const;
+    void updateAimCamera(float alpha);
+    void drawAimMarkers();
 
 
     std::unique_ptr<voxel::VoxelRenderer> m_voxelRenderer;
