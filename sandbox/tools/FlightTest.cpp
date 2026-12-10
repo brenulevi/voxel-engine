@@ -50,6 +50,10 @@ struct Sim {
     void log() const {
         const auto& tm = airplane->telemetry();
         std::printf("[step %.2f ms] ", steps ? stepMs / steps : 0.0);
+        if (airplane->aim) { // how far the nose is from the aim
+            const glm::vec3 nose = plane->rotation * glm::vec3(0, 0, -1);
+            std::printf("noseErr=%5.2f ", glm::degrees(std::acos(glm::clamp(glm::dot(nose, glm::normalize(*airplane->aim)), -1.0f, 1.0f))));
+        }
         const_cast<Sim*>(this)->stepMs = 0.0;
         const_cast<Sim*>(this)->steps = 0;
         std::printf("t=%5.1f spd=%5.1f alt=%7.1f vs=%6.1f aoa=%5.1f pitch=%6.1f bank=%6.1f hdg=%5.1f thr=%4.0f g=%4.2f "

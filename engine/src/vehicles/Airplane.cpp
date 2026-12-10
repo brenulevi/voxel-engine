@@ -429,7 +429,7 @@ float Airplane::surfaceForce(const AeroSurface& s, float deflection, float flapS
     return a - shift; // the surface's own angle (with incidence), without the control shift
 }
 
-AirplaneControls Airplane::steer(glm::quat rot, glm::vec3 w, float bodyAlpha) const {
+AirplaneControls Airplane::steer(glm::quat rot, glm::vec3 w, float bodyAlpha, float dt) {
     const Instructor& k = instructor;
     AirplaneControls c;
     const glm::vec3 d = glm::normalize(glm::inverse(rot) * *aim); // target direction in body space (-Z = nose)
@@ -438,25 +438,38 @@ AirplaneControls Airplane::steer(glm::quat rot, glm::vec3 w, float bodyAlpha) co
     const float pitchErr = std::atan2(d.y, std::max(-d.z, 0.05f));
     // Yaw: rudder brings small sideways errors in (big ones are the bank's job).
     const float yawErr = std::atan2(d.x, std::max(-d.z, 0.05f));
-    // Roll: far off the nose, bank so the target is straight "up" from the cockpit, then pull;
-    // near the nose, level the wings (bank angle around the nose, from the world's up).
+    // Roll. Small and medium errors: a coordinated turn, banked in proportion to the heading error
+    // between the nose and the aim (world horizontal plane), level wings when the heading matches.
+    // Big errors: bank so the target is straight "up" from the cockpit, then pull.
     const glm::vec3 upLocal = glm::inverse(rot) * glm::vec3(0, 1, 0);
     const float levelErr = std::atan2(upLocal.x, upLocal.y); // world up leans to the left wing when banked right
+    const float bank = -levelErr;                             // + = right wing down
+    const glm::vec3 noseW = rot * glm::vec3(0, 0, -1), aimW = glm::normalize(*aim);
+    const glm::vec2 nf(noseW.x, noseW.z), af(aimW.x, aimW.z);
+    float headingErr = 0.0f;                                  // + = aim is to the right
+    if (glm::dot(nf, nf) > 1e-4f && glm::dot(af, af) > 1e-4f)
+        headingErr = std::atan2(nf.x * af.y - nf.y * af.x, glm::dot(nf, af));
+    // Heading means little when the nose or the aim points nearly straight up or down.
+    const float flat = std::min(glm::length(nf), glm::length(af));
+    float turnBank = std::clamp(k.bankPerHeading * headingErr * smooth01(0.1f, 0.4f, flat), -k.maxBank, k.maxBank);
     float bankErr = std::atan2(d.x, std::abs(d.y) < 1e-3f && d.x == 0.0f ? 1.0f : d.y);
-    // A target below: rolling inverted to pull down is not what a pilot does for small dives.
-    if (d.y < 0.0f && off < 0.6f) bankErr = std::atan2(d.x, 0.35f);
-    // Blend by the sideways error only: a target straight above or below the nose is a pull or a
-    // push with the wings level; banking is for turning.
-    const float far = smooth01(k.levelBelow, k.levelBelow * 4.0f, std::abs(yawErr));
-    // Bank limit: steep turns up to maxBank, past it only to reverse towards a target behind.
-    const float bank = -levelErr;
+    if (d.y < 0.0f && off < 0.6f) bankErr = std::atan2(d.x, 0.35f); // no rolling inverted for small dives
     const float maxBank = off > 1.6f ? 1.6f : k.maxBank;
-    const float rollErr = std::clamp(bank + glm::mix(levelErr, bankErr, far), -maxBank, maxBank) - bank;
-    c.pitch = std::clamp(k.pitchGain * pitchErr - k.pitchDamping * w.x, -1.0f, 1.0f);
+    const float overhead = std::clamp(bank + bankErr, -maxBank, maxBank);
+    const float big = smooth01(0.5f, 1.0f, off);
+    const float rollErr = glm::mix(turnBank, overhead, big) - bank;
+    const float far = std::min(1.0f, std::abs(turnBank) / 0.3f + big); // how much the bank does the turning
+    // The aim commands the nose (not the flight path): near the target an integral term learns the
+    // steady stick and rudder that keep the nose exactly on it (trim, power, angle of attack).
+    const bool near = off < 0.06f;
+    const float leak = near ? 1.0f : std::exp(-dt * 2.0f);
+    m_pitchTrim = std::clamp(m_pitchTrim * leak + (near ? k.trimRate * k.pitchGain * pitchErr * dt : 0.0f), -0.4f, 0.4f);
+    m_yawTrim = std::clamp(m_yawTrim * leak + (near ? k.trimRate * k.yawGain * yawErr * dt : 0.0f), -0.3f, 0.3f);
+    c.pitch = std::clamp(k.pitchGain * pitchErr + m_pitchTrim - k.pitchDamping * w.x, -1.0f, 1.0f);
     // Ease off near the stall (the instructor never pulls it into a stall on its own).
     c.pitch = std::min(c.pitch, (k.maxAlpha - bodyAlpha) * 8.0f);
     c.roll = std::clamp(k.rollGain * rollErr - k.rollDamping * -w.z, -1.0f, 1.0f); // body +Z spin = roll left
-    c.yaw = std::clamp(k.yawGain * yawErr * (1.0f - 0.7f * far) + k.yawDamping * -(-w.y), -1.0f, 1.0f);
+    c.yaw = std::clamp(k.yawGain * yawErr * (1.0f - 0.7f * far) + m_yawTrim + k.yawDamping * -(-w.y), -1.0f, 1.0f);
     return c;
 }
 
@@ -472,7 +485,7 @@ void Airplane::fixedUpdate(Scene& scene, VoxelObject& object, float dt, const Gr
         const glm::vec3 wLocal = glm::inverse(object.rotation) * ph.angularVelocity(object.physicsBody);
         const glm::vec3 airBody = glm::inverse(object.rotation) * -ph.linearVelocity(object.physicsBody);
         const float alpha = glm::length(airBody) > 5.0f ? std::atan2(airBody.y, airBody.z) : 0.0f;
-        const AirplaneControls auto_ = steer(object.rotation, wLocal, alpha);
+        const AirplaneControls auto_ = steer(object.rotation, wLocal, alpha, dt);
         if (std::abs(in.pitch) < 0.01f) in.pitch = auto_.pitch;
         if (std::abs(in.roll) < 0.01f) in.roll = auto_.roll;
         if (std::abs(in.yaw) < 0.01f) in.yaw = auto_.yaw;
