@@ -41,6 +41,9 @@ struct VoxelRenderSettings {
     bool shadowCache = true;
     float shadowCacheMargin = 0.1f;
     int shadowCacheMaxRedraws = 1; // cascades 1+ redrawn per frame at most (0 = no limit)
+    // Cascades 2+ (beyond ~17 m) redraw for changed casters (far tiles regenerating as you move) at
+    // most every this many frames; a moved box or sun still redraws at once. 0 = no limit.
+    int shadowFarRedrawFrames = 8;
 
     // Point lights
     bool pointLights = true;
@@ -61,6 +64,12 @@ struct VoxelRenderSettings {
     bool ssao = true;             // screen-space AO between objects and the ground
     float ssaoRadius = 0.6f;      // meters
     float ssaoStrength = 1.6f;
+    // SSAO at half resolution, upsampled with depth-aware weights; with ssaoTemporal it is also
+    // accumulated over frames (last frame's AO reprojected, rejected where depth or normal don't
+    // match), so each frame adds ssaoTemporalBlend of fresh, differently rotated samples.
+    bool ssaoHalfRes = true;
+    bool ssaoTemporal = true;
+    float ssaoTemporalBlend = 0.15f;
     bool showAO = false;
 
     bool drawSky = true;
@@ -91,6 +100,12 @@ struct VoxelRenderSettings {
     // default: with empty-space skipping the steps it saves are cheap, and it cost more than it saved.
     bool coarseDepth = false;
     int coarseDepthDiv = 4;
+    // Sun cascades 1+ take terrain shadows from the far tiles (20-40 cm voxels) instead of the 10 cm
+    // near tiles; cascade 0 keeps the near tiles. The far casters are pushed coarseShadowBias far
+    // voxels away from the sun, so the near ground under them doesn't shadow itself. Near tiles
+    // streaming in then no longer invalidate the cached cascades 1+ either.
+    bool coarseTerrainShadows = true;
+    float coarseShadowBias = 1.5f;
     // New voxel volumes uploaded per frame: at most this many ms of CPU (0 = all at once). At least
     // one goes up every frame; edits to volumes already on the GPU are never held back.
     float uploadBudgetMs = 2.0f;
@@ -262,6 +277,7 @@ private:
         float radius = 0.0f, texel = 0.0f;
         glm::mat4 viewProj{1.0f}; // the box the cached content was drawn with
         int age = 0;              // frames this cascade has waited for a redraw
+        int sinceRedraw = 0;      // frames since it was last redrawn
         glm::vec3 sunDir{0.0f};
         uint64_t hash = 0;        // of the box and of the static casters in it
     };
@@ -310,6 +326,17 @@ private:
     // Scene buffers (direct, ambient, normal, depth) and AO targets.
     unsigned m_sceneFbo = 0, m_direct = 0, m_ambient = 0, m_normal = 0, m_depth = 0;
     unsigned m_aoFbo = 0, m_ao = 0, m_aoBlurFbo = 0, m_aoBlur = 0;
+    // AO targets are at full or half resolution (ssaoHalfRes). The temporal history ping-pongs:
+    // RGBA16F (AO, view depth, octahedral normal) per AO texel.
+    unsigned m_aoHist[2] = {}, m_aoHistFbo[2] = {};
+    int m_aoHistIndex = 0;
+    bool m_aoHistValid = false;
+    glm::ivec2 m_aoSize{0};
+    int m_aoScale = 0; // full-resolution pixels per AO texel (1 or 2)
+    glm::mat4 m_prevViewProj{1.0f};
+    uint32_t m_frameIndex = 0;
+    Shader m_ssaoTemporalShader;
+    void ensureAoTargets(int scale);
     unsigned m_glassFbo = 0, m_glassRadiance = 0, m_glassTransmittance = 0, m_glassRefract = 0;
     int m_width = 0, m_height = 0;
     glm::vec3 m_ssaoKernel[16]{};

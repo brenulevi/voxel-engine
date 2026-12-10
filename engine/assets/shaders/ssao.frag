@@ -1,6 +1,8 @@
 #version 460 core
 // Screen-space ambient occlusion (normal-oriented hemisphere). Gives contact darkening
 // between separate objects and the ground, which per-voxel AO can't see.
+// Runs at full or half resolution (uScale): each AO pixel uses the full-res texel at
+// pix * uScale as its center, so the upsample can match AO texels to depth exactly.
 in vec2 vNdc;
 
 uniform sampler2D uDepth;
@@ -11,14 +13,16 @@ uniform mat3 uView;          // world -> view rotation, for normals
 uniform vec3 uKernel[16];    // hemisphere samples (z up), denser near the center
 uniform float uRadius;       // meters
 uniform float uStrength;
+uniform int uScale;          // 1 = full resolution, 2 = half
+uniform float uFrameAngle;   // extra rotation per frame, for temporal accumulation
 
 out float outAO;
 
-vec3 viewPos(vec2 uv) {
-    float d = texture(uDepth, uv).r;
+vec3 viewPos(vec2 uv, float d) {
     vec4 v = uInvProj * vec4(uv * 2.0 - 1.0, d, 1.0); // reversed Z, 0..1
     return v.xyz / v.w;
 }
+vec3 viewPos(vec2 uv) { return viewPos(uv, texture(uDepth, uv).r); }
 
 float hash12(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -27,15 +31,17 @@ float hash12(vec2 p) {
 }
 
 void main() {
-    vec2 uv = vNdc * 0.5 + 0.5;
-    vec4 nTex = texture(uNormal, uv);
+    ivec2 pix = ivec2(gl_FragCoord.xy) * uScale;
+    vec2 fullSize = vec2(textureSize(uDepth, 0));
+    vec2 uv = (vec2(pix) + 0.5) / fullSize;
+    vec4 nTex = texelFetch(uNormal, pix, 0);
     if (nTex.a == 0.0) { outAO = 1.0; return; } // sky
 
-    vec3 P = viewPos(uv);
+    vec3 P = viewPos(uv, texelFetch(uDepth, pix, 0).r);
     vec3 N = normalize(uView * (nTex.xyz * 2.0 - 1.0));
 
     // Random rotation around the normal per pixel (4x4 pattern, removed by the blur).
-    float a = hash12(floor(mod(gl_FragCoord.xy, 4.0)) + 0.5) * 6.2831853;
+    float a = hash12(floor(mod(gl_FragCoord.xy, 4.0)) + 0.5) * 6.2831853 + uFrameAngle;
     vec3 rnd = vec3(cos(a), sin(a), 0.0);
     vec3 T = normalize(rnd - N * dot(rnd, N));
     vec3 B = cross(N, T);

@@ -128,7 +128,8 @@ VoxelRenderer::VoxelRenderer(const std::string& shaderDir)
       m_frontShader(shaderDir + "/voxel.vert", shaderDir + "/voxel_front.frag"),
       m_shadowFrontShader(shaderDir + "/voxel.vert", shaderDir + "/voxel_shadow_front.frag"),
       m_countShader(shaderDir + "/voxel.vert", shaderDir + "/voxel_count.frag"),
-      m_coarseShader(shaderDir + "/voxel.vert", shaderDir + "/voxel_coarse.frag") {
+      m_coarseShader(shaderDir + "/voxel.vert", shaderDir + "/voxel_coarse.frag"),
+      m_ssaoTemporalShader(shaderDir + "/fullscreen.vert", shaderDir + "/ssao_temporal.frag") {
     glCreateBuffers(1, &m_cubeVbo);
     glNamedBufferStorage(m_cubeVbo, sizeof(kCubeVerts), kCubeVerts, 0);
     glCreateBuffers(1, &m_cubeEbo);
@@ -185,6 +186,7 @@ VoxelRenderer::~VoxelRenderer() {
     glDeleteTextures(1, &m_coarseTex);
     glDeleteBuffers(1, &m_clusterLights);
     glDeleteQueries(kQuerySlots * kQueriesPerSlot, &m_queries[0][0]);
+    deleteTargets({&m_aoHistFbo[0], &m_aoHistFbo[1]}, {&m_aoHist[0], &m_aoHist[1]});
     GpuVolume::collectRetired(0.0f, true);
     deleteTargets({&m_shadowFbo, &m_sceneFbo, &m_aoFbo, &m_aoBlurFbo, &m_pointShadowFbo, &m_glassFbo},
                   {&m_shadowDepth, &m_shadowTint, &m_shadowCacheDepth, &m_shadowCacheTint, &m_direct, &m_ambient, &m_normal, &m_depth, &m_ao, &m_aoBlur,
@@ -236,7 +238,7 @@ void VoxelRenderer::collectTimers() {
 
 void VoxelRenderer::reloadShaders() {
     for (Shader* s : {&m_shader, &m_shadowShader, &m_skyShader, &m_groundShader, &m_ssaoShader, &m_blurShader,
-                      &m_compositeShader, &m_pointShadowShader, &m_clusterShader, &m_glassShader, &m_frontShader, &m_shadowFrontShader, &m_countShader, &m_coarseShader})
+                      &m_compositeShader, &m_pointShadowShader, &m_clusterShader, &m_glassShader, &m_frontShader, &m_shadowFrontShader, &m_countShader, &m_coarseShader, &m_ssaoTemporalShader})
         s->reload();
     invalidatePointShadows();
     invalidateShadowCache();
@@ -768,8 +770,6 @@ void VoxelRenderer::ensureSceneTargets(int w, int h) {
     makeTex(m_ambient, GL_RGBA16F, GL_NEAREST);
     makeTex(m_normal, GL_RGB10_A2, GL_NEAREST);
     makeTex(m_depth, GL_DEPTH_COMPONENT32F, GL_NEAREST);
-    makeTex(m_ao, GL_R8, GL_LINEAR);
-    makeTex(m_aoBlur, GL_R8, GL_LINEAR);
     makeTex(m_glassRadiance, GL_RGBA16F, GL_NEAREST);
     makeTex(m_glassTransmittance, GL_RGBA8, GL_NEAREST);
     makeTex(m_glassRefract, GL_RGBA32F, GL_NEAREST);
@@ -788,13 +788,32 @@ void VoxelRenderer::ensureSceneTargets(int w, int h) {
     glNamedFramebufferTexture(m_glassFbo, GL_COLOR_ATTACHMENT2, m_glassRefract, 0);
     glNamedFramebufferDrawBuffers(m_glassFbo, 3, bufs);
 
-    glCreateFramebuffers(1, &m_aoFbo);
-    glNamedFramebufferTexture(m_aoFbo, GL_COLOR_ATTACHMENT0, m_ao, 0);
-    glCreateFramebuffers(1, &m_aoBlurFbo);
-    glNamedFramebufferTexture(m_aoBlurFbo, GL_COLOR_ATTACHMENT0, m_aoBlur, 0);
+    m_aoScale = 0; // AO targets follow (ensureAoTargets)
 
     if (glCheckNamedFramebufferStatus(m_sceneFbo, GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
         log::error("Scene framebuffer incomplete");
+}
+
+void VoxelRenderer::ensureAoTargets(int scale) {
+    const glm::ivec2 size((m_width + scale - 1) / scale, (m_height + scale - 1) / scale);
+    if (scale == m_aoScale && size == m_aoSize && m_aoFbo) return;
+    deleteTargets({&m_aoFbo, &m_aoBlurFbo, &m_aoHistFbo[0], &m_aoHistFbo[1]}, {&m_ao, &m_aoBlur, &m_aoHist[0], &m_aoHist[1]});
+    m_aoScale = scale;
+    m_aoSize = size;
+    m_aoHistValid = false;
+    auto make = [&](unsigned& tex, unsigned& fbo, GLenum format, GLenum filter) {
+        glCreateTextures(GL_TEXTURE_2D, 1, &tex);
+        glTextureStorage2D(tex, 1, format, size.x, size.y);
+        glTextureParameteri(tex, GL_TEXTURE_MIN_FILTER, filter);
+        glTextureParameteri(tex, GL_TEXTURE_MAG_FILTER, filter);
+        glTextureParameteri(tex, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTextureParameteri(tex, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glCreateFramebuffers(1, &fbo);
+        glNamedFramebufferTexture(fbo, GL_COLOR_ATTACHMENT0, tex, 0);
+    };
+    make(m_ao, m_aoFbo, GL_R8, GL_LINEAR);
+    make(m_aoBlur, m_aoBlurFbo, GL_R8, GL_LINEAR);
+    for (int i = 0; i < 2; ++i) make(m_aoHist[i], m_aoHistFbo[i], GL_RGBA16F, GL_NEAREST);
 }
 
 void VoxelRenderer::setLightingUniforms(Shader& s, const VoxelRenderSettings& st, const Camera& camera) {
@@ -1032,7 +1051,12 @@ void VoxelRenderer::renderShadows(std::span<VoxelObject* const> objects, const C
 
     // Far terrain tiles under the near tiles don't cast: the near tiles do, and the two would
     // shadow each other.
-    std::vector<char> skipShadow(objects.size(), 0);
+    // coarseTerrainShadows: in cascades 1+ it's the other way round. The far tiles under the near
+    // area cast (pushed back a little, see uCasterOffset) and the near tiles don't: far tiles are
+    // 8x fewer voxels to march, and near tiles streaming in or being edited don't invalidate the
+    // outer cascades. Cascade 0 keeps the near tiles at full detail.
+    std::vector<char> skipShadow(objects.size(), 0), farUnderNear(objects.size(), 0);
+    const bool coarseShadows = s.coarseTerrainShadows && m_terrain;
     if (m_terrain) {
         const glm::vec2 focus = m_terrain->fadeFocus();
         const float reach = m_terrain->fadeRange().y;
@@ -1044,6 +1068,7 @@ void VoxelRenderer::renderShadows(std::span<VoxelObject* const> objects, const C
             const glm::vec2 c(o->position.x, o->position.z);
             const glm::vec2 d = glm::max(glm::abs(focus - c) - half, glm::vec2(0.0f));
             skipShadow[i] = glm::length(d) < reach ? 1 : 0;
+            farUnderNear[i] = skipShadow[i];
         }
     }
 
@@ -1079,6 +1104,7 @@ void VoxelRenderer::renderShadows(std::span<VoxelObject* const> objects, const C
         sh.set("uModel", model);
         sh.set("uDims", glm::vec3(o->dims()));
         sh.set("uLightDirLocal", glm::normalize(glm::mat3(glm::inverse(model)) * -sunDir));
+        sh.set("uCasterOffset", coarseShadows && c > 0 && farUnderNear[i] ? s.coarseShadowBias : 0.0f);
         bindVolume(*o->m_gpu);
         glDrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_INT, nullptr);
         if (pass == 0) {
@@ -1117,7 +1143,8 @@ void VoxelRenderer::renderShadows(std::span<VoxelObject* const> objects, const C
         p.viewProj = viewProj;
     };
     // Casters in a plan's box (the depth range is wide enough already), and the static ones' hash.
-    auto cull = [&](Plan& p) {
+    auto cull = [&](Plan& p, int c) {
+        const bool coarse = coarseShadows && c > 0;
         p.statics.clear();
         p.dynamics.clear();
         const float zNear = -p.lc.z - casterRange, zFar = -p.lc.z + p.radius;
@@ -1126,9 +1153,14 @@ void VoxelRenderer::renderShadows(std::span<VoxelObject* const> objects, const C
         hashValue(h, m_glassTint);
         hashValue(h, earlyZ);
         hashValue(h, s.skipEmpty);
+        hashValue(h, coarse);
+        if (coarse) hashValue(h, s.coarseShadowBias);
         for (size_t i : order) {
             const VoxelObject* o = objects[i];
-            if (o->solidCount() == 0 || !o->m_gpu || skipShadow[i]) continue;
+            if (o->solidCount() == 0 || !o->m_gpu) continue;
+            if (coarse ? (o->terrainRole == VoxelObject::TerrainRole::Near || (skipShadow[i] && !farUnderNear[i]))
+                       : skipShadow[i] != 0)
+                continue;
             const Bounds& b = bounds[i];
             if (std::abs(b.lightPos.x - p.lc.x) > p.radius + b.radius || std::abs(b.lightPos.y - p.lc.y) > p.radius + b.radius ||
                 -b.lightPos.z > zFar + b.radius || -b.lightPos.z < zNear - b.radius)
@@ -1170,7 +1202,7 @@ void VoxelRenderer::renderShadows(std::span<VoxelObject* const> objects, const C
         Plan& p = plans[size_t(c)];
         setBox(p, lc, radius, texel,
                glm::ortho(lc.x - radius, lc.x + radius, lc.y - radius, lc.y + radius, zNear, zFar) * lightView);
-        cull(p);
+        cull(p, c);
         p.redraw = !caching || !cc.staticValid || cc.hash != p.hash;
         m_cascadeSplits[c] = splits[c + 1];
     }
@@ -1178,6 +1210,16 @@ void VoxelRenderer::renderShadows(std::span<VoxelObject* const> objects, const C
     // 2. Redraw budget: cascade 0 (where shadows are sharpest) always, then at most
     //    shadowCacheMaxRedraws of the others, the longest waiting first. A cascade that waits keeps
     //    its old box and cache for now (its shadows lag a frame or two), so redraws spread over frames.
+    // Far cascades whose box and sun are unchanged wait shadowFarRedrawFrames between redraws.
+    if (caching && s.shadowFarRedrawFrames > 0) {
+        for (int c = 2; c < kCascades; ++c) {
+            Plan& p = plans[size_t(c)];
+            CascadeCache& cc = m_cascadeCache[c];
+            if (!p.redraw || !cc.staticValid || cc.sunDir != sunDir || cc.lc != p.lc || cc.radius != p.radius) continue;
+            if (cc.sinceRedraw >= s.shadowFarRedrawFrames) continue;
+            p.redraw = false; // keep the cached content (and box) a little longer
+        }
+    }
     if (caching && s.shadowCacheMaxRedraws > 0) {
         std::vector<int> waiting;
         for (int c = 1; c < kCascades; ++c)
@@ -1188,7 +1230,7 @@ void VoxelRenderer::renderShadows(std::span<VoxelObject* const> objects, const C
             CascadeCache& cc = m_cascadeCache[c];
             Plan& p = plans[size_t(c)];
             setBox(p, cc.lc, cc.radius, cc.texel, cc.viewProj);
-            cull(p); // for the dynamic bodies in the old box
+            cull(p, c); // for the dynamic bodies in the old box
             p.redraw = false;
             ++cc.age;
         }
@@ -1198,6 +1240,7 @@ void VoxelRenderer::renderShadows(std::span<VoxelObject* const> objects, const C
     for (int c = 0; c < kCascades; ++c) {
         Plan& p = plans[size_t(c)];
         CascadeCache& cc = m_cascadeCache[c];
+        ++cc.sinceRedraw;
         m_lightViewProj[c] = p.viewProj;
         m_cascadeTexelWorld[c] = p.texel;
         sh.set("uViewProj", p.viewProj);
@@ -1222,6 +1265,7 @@ void VoxelRenderer::renderShadows(std::span<VoxelObject* const> objects, const C
                 cc.hash = p.hash;
                 cc.staticValid = true;
                 cc.age = 0;
+                cc.sinceRedraw = 0;
                 ++m_stats.shadowCascadesRedrawn;
             }
             glCopyImageSubData(m_shadowCacheDepth, GL_TEXTURE_2D_ARRAY, 0, 0, 0, c, m_shadowDepth, GL_TEXTURE_2D_ARRAY, 0,
@@ -1612,10 +1656,18 @@ void VoxelRenderer::render(std::span<const std::unique_ptr<VoxelObject>> objects
     const glm::mat4 invProj = glm::inverse(proj);
     glBindTextureUnit(4, m_depth);
     glBindTextureUnit(5, m_normal);
+    const int aoScale = s.ssaoHalfRes ? 2 : 1;
+    const bool temporal = s.ssaoTemporal && m_ssaoTemporalShader.valid();
     if (s.ssao && m_ssaoShader.valid() && m_blurShader.valid()) {
+        ensureAoTargets(aoScale);
+        if (!temporal) m_aoHistValid = false;
         beginTimer(kTimerSsao);
+        glViewport(0, 0, m_aoSize.x, m_aoSize.y);
         glBindFramebuffer(GL_FRAMEBUFFER, m_aoFbo);
         m_ssaoShader.bind();
+        m_ssaoShader.set("uScale", aoScale);
+        // Golden-angle step per frame: temporal accumulation then averages many kernel rotations.
+        m_ssaoShader.set("uFrameAngle", temporal ? float(m_frameIndex % 64u) * 2.39996323f : 0.0f);
         m_ssaoShader.set("uDepth", 4);
         m_ssaoShader.set("uNormal", 5);
         m_ssaoShader.set("uProj", proj);
@@ -1626,15 +1678,43 @@ void VoxelRenderer::render(std::span<const std::unique_ptr<VoxelObject>> objects
         m_ssaoShader.set("uStrength", s.ssaoStrength);
         glDrawArrays(GL_TRIANGLES, 0, 3);
 
+        unsigned blurSource = m_ao;
+        if (temporal) {
+            const int cur = m_aoHistIndex ^ 1;
+            glBindFramebuffer(GL_FRAMEBUFFER, m_aoHistFbo[cur]);
+            glBindTextureUnit(8, m_ao);
+            glBindTextureUnit(9, m_aoHist[m_aoHistIndex]);
+            m_ssaoTemporalShader.bind();
+            m_ssaoTemporalShader.set("uAO", 8);
+            m_ssaoTemporalShader.set("uHistory", 9);
+            m_ssaoTemporalShader.set("uDepth", 4);
+            m_ssaoTemporalShader.set("uNormal", 5);
+            m_ssaoTemporalShader.set("uInvViewProj", glm::inverse(viewProj));
+            m_ssaoTemporalShader.set("uViewProj", viewProj);
+            m_ssaoTemporalShader.set("uPrevViewProj", m_prevViewProj);
+            m_ssaoTemporalShader.set("uScale", aoScale);
+            m_ssaoTemporalShader.set("uHistoryValid", m_aoHistValid ? 1 : 0);
+            m_ssaoTemporalShader.set("uBlend", glm::clamp(s.ssaoTemporalBlend, 0.01f, 1.0f));
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            m_aoHistIndex = cur;
+            m_aoHistValid = true;
+            blurSource = m_aoHist[cur];
+        }
+
         glBindFramebuffer(GL_FRAMEBUFFER, m_aoBlurFbo);
-        glBindTextureUnit(8, m_ao);
+        glBindTextureUnit(8, blurSource);
         m_blurShader.bind();
         m_blurShader.set("uAO", 8);
         m_blurShader.set("uDepth", 4);
         m_blurShader.set("uInvProj", invProj);
+        m_blurShader.set("uScale", aoScale);
         glDrawArrays(GL_TRIANGLES, 0, 3);
         endTimer();
+    } else {
+        m_aoHistValid = false;
     }
+    m_prevViewProj = viewProj;
+    ++m_frameIndex;
 
     // --- 4. Composite into the caller's framebuffer --------------------------
     glBindFramebuffer(GL_FRAMEBUFFER, GLuint(prevFbo));
@@ -1660,6 +1740,7 @@ void VoxelRenderer::render(std::span<const std::unique_ptr<VoxelObject>> objects
         m_compositeShader.set("uInvViewProj", glm::inverse(viewProj));
         m_compositeShader.set("uSSAOEnabled", s.ssao ? 1 : 0);
         m_compositeShader.set("uShowAO", s.showAO ? 1 : 0);
+        m_compositeShader.set("uAOScale", m_aoScale > 0 ? m_aoScale : 1);
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
     endTimer();

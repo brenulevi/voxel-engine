@@ -11,6 +11,7 @@ uniform mat4 uViewProj;   // light view-projection
 uniform mat4 uModel;
 uniform vec3 uLightDirLocal; // direction the light travels, in grid space, normalized
 uniform int uTintPass;
+uniform float uCasterOffset = 0.0; // voxels to push the written depth away from the light
 
 layout(location = 0) out vec4 outTint;
 #ifdef VOXEL_FRONT_FACES
@@ -36,6 +37,10 @@ void main() {
         if (glassT < 0.0) discard;
         t = glassT;
     }
+    // Coarse casters standing in for finer geometry (far terrain under the near tiles, in the
+    // outer cascades) are pushed away from the sun so they don't shadow the fine surface they
+    // approximate. Only ever increases depth, so depth_greater holds.
+    t += uCasterOffset;
     vec4 clip = uViewProj * uModel * vec4(ro + rd * t, 1.0);
     gl_FragDepth = (clip.z / clip.w) * 0.5 + 0.5;
     outTint = vec4(T, 1.0);

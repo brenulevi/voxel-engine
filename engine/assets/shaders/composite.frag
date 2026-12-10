@@ -15,6 +15,31 @@ uniform sampler2D uGlassRefract;       // xy = refracted screen position, z = gl
 uniform mat4 uInvViewProj;
 uniform int uSSAOEnabled;
 uniform int uShowAO;
+uniform int uAOScale;          // AO texture resolution divisor (1 or 2)
+
+// Half-res AO: bilinear over the 4 nearest AO texels, weighted by how well the depth each was
+// computed at (the full-res texel at 2x its index) matches this pixel's depth.
+float upsampleAO(vec2 uv) {
+    ivec2 aoSize = textureSize(uAO, 0);
+    vec2 f = uv * vec2(aoSize) - 0.5;
+    ivec2 base = ivec2(floor(f));
+    vec2 t = f - vec2(base);
+    ivec2 fullMax = textureSize(uDepth, 0) - 1;
+    float d = texture(uDepth, uv).r; // reversed Z: relative depth difference ~ relative distance difference
+    float sum = 0.0, wsum = 0.0, best = 1.0, bestDiff = 1e9;
+    for (int i = 0; i < 4; ++i) {
+        ivec2 o = ivec2(i & 1, i >> 1);
+        ivec2 q = clamp(base + o, ivec2(0), aoSize - 1);
+        float dq = texelFetch(uDepth, min(q * uAOScale, fullMax), 0).r;
+        float rel = abs(dq - d) / max(d, 1e-7);
+        float a = texelFetch(uAO, q, 0).r;
+        float wb = (o.x == 1 ? t.x : 1.0 - t.x) * (o.y == 1 ? t.y : 1.0 - t.y);
+        float w = wb * (1.0 / (1.0 + rel * 200.0));
+        sum += a * w; wsum += w;
+        if (rel < bestDiff) { bestDiff = rel; best = a; }
+    }
+    return wsum > 1e-4 ? sum / wsum : best;
+}
 
 out vec4 fragColor;
 
@@ -28,7 +53,7 @@ void main() {
         vec2 r = clamp(rf.xy, vec2(0.0), vec2(1.0));
         if (texture(uDepth, r).r < rf.z) suv = r; // reversed Z: smaller is farther
     }
-    float ao = uSSAOEnabled != 0 ? texture(uAO, suv).r : 1.0;
+    float ao = uSSAOEnabled == 0 ? 1.0 : (uAOScale > 1 ? upsampleAO(suv) : texture(uAO, suv).r);
     if (uShowAO != 0) { fragColor = vec4(vec3(ao), 1.0); return; }
 
     vec3 color = texture(uDirect, suv).rgb + texture(uAmbient, suv).rgb * ao;
