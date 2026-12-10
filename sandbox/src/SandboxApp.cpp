@@ -343,30 +343,61 @@ glm::vec3 SandboxApp::aimDirection() const {
     return {-std::sin(m_aimYaw) * std::cos(m_aimPitch), std::sin(m_aimPitch), -std::cos(m_aimYaw) * std::cos(m_aimPitch)};
 }
 
-// Mouse-aim camera: behind the airplane along the aim (or the free-look direction), horizon
-// nearly level. It is not rigidly attached: the view eases after the aim, the camera trails the
-// airplane on a spring, rolls a little with its bank, widens with speed and shakes with the load.
+// Moves the aim point with the mouse in screen space (right on screen is right, even banked or
+// inverted) and keeps it inside the view, so the circle never leaves the screen.
+void SandboxApp::moveAim(glm::vec2 mouseDelta) {
+    glm::vec3 d = aimDirection();
+    const glm::vec3 fwd = m_camera.forward(), up = m_camera.up(), right = m_camera.right();
+    d = glm::angleAxis(-mouseDelta.x * 0.0022f, up) * d;
+    d = glm::angleAxis(-mouseDelta.y * 0.0022f, right) * d;
+    // Keep it within a cone around the view direction (a bit inside the vertical half FOV).
+    const float maxAngle = 0.85f * 0.5f * m_camera.fovY;
+    const float cosA = glm::dot(glm::normalize(d), fwd);
+    if (cosA < std::cos(maxAngle)) {
+        const glm::vec3 side = glm::normalize(d - fwd * cosA);
+        d = fwd * std::cos(maxAngle) + side * std::sin(maxAngle);
+    }
+    d = glm::normalize(d);
+    m_aimYaw = std::atan2(-d.x, -d.z);
+    m_aimPitch = std::clamp(std::asin(std::clamp(d.y, -1.0f, 1.0f)), glm::radians(-85.0f), glm::radians(85.0f));
+}
+
+// Mouse-aim camera: behind the airplane, looking where its nose points (the aim moves freely on
+// screen and the airplane turns towards it). Hold C to orbit around the airplane. The camera
+// carries its up vector with the airplane through loops and levels the horizon again when the
+// nose is not steep. It is not rigidly attached: the view eases after the nose, the camera trails
+// the airplane on a spring, rolls a little with its bank, widens with speed and shakes with the load.
 void SandboxApp::updateAimCamera(float alpha) {
     if (!m_plane) return;
     AimCam& c = m_aimCam;
     const float dt = std::clamp(float(m_frameDt), 0.0f, 0.1f);
     const glm::vec3 p = glm::mix(m_plane->prevPosition, m_plane->position, alpha);
+    const glm::quat q = glm::normalize(glm::slerp(m_plane->prevRotation, m_plane->rotation, alpha));
+    const glm::vec3 nose = glm::normalize(q * glm::vec3(0, 0, -1));
     const auto* t = m_airplane ? &m_airplane->telemetry() : nullptr;
     const glm::vec3 vel = t ? t->velocity : glm::vec3(0.0f);
-    const float targetYaw = m_aimYaw + m_orbitYaw, targetPitch = std::clamp(m_aimPitch + m_orbitPitch, -1.5f, 1.5f);
     if (!c.init || dt <= 0.0f) {
         c = AimCam{.lagRate = c.lagRate, .spring = c.spring, .bankFollow = c.bankFollow, .speedFov = c.speedFov, .shakeScale = c.shakeScale, .baseFov = c.baseFov};
         c.init = true;
-        c.yaw = targetYaw;
-        c.pitch = targetPitch;
+        c.rot = std::abs(nose.y) < 0.99f ? glm::quatLookAt(nose, glm::vec3(0, 1, 0)) : q;
         c.anchor = p;
         c.anchorVel = vel;
         c.fov = c.baseFov;
     }
-    // View direction eases after the aim (wrapping yaw).
-    const float k = 1.0f - std::exp(-dt * c.lagRate);
-    c.yaw += std::remainder(targetYaw - c.yaw, glm::two_pi<float>()) * k;
-    c.pitch += (targetPitch - c.pitch) * k;
+    // Target: look along the nose, keeping the camera's current up (no flip through vertical),
+    // then level the horizon, strongly when the nose is near level and not at all when vertical.
+    {
+        glm::vec3 up = c.rot * glm::vec3(0, 1, 0);
+        if (std::abs(glm::dot(up, nose)) > 0.98f) up = c.rot * glm::vec3(0, 0, 1);
+        glm::quat target = glm::quatLookAt(nose, up);
+        const float flat = 1.0f - std::abs(nose.y);
+        if (flat > 0.01f) {
+            const glm::quat level = glm::quatLookAt(nose, glm::vec3(0, 1, 0));
+            target = glm::normalize(glm::slerp(target, level, 1.0f - std::exp(-dt * 4.0f * flat * flat)));
+        }
+        const float k = 1.0f - std::exp(-dt * c.lagRate);
+        c.rot = glm::normalize(glm::slerp(c.rot, target, k));
+    }
     // Anchor: a critically damped spring that matches the airplane's velocity, so it lags only
     // under acceleration (pulling G, throttle, crashes), never at a steady speed.
     {
@@ -405,14 +436,17 @@ void SandboxApp::updateAimCamera(float alpha) {
     const float amp = glm::radians(0.45f) * c.shake;
     const float shYaw = amp * wobble(23.0f, 37.0f, 51.0f), shPitch = amp * wobble(29.0f, 43.0f, 61.0f);
 
-    const glm::vec3 dir(-std::sin(c.yaw) * std::cos(c.pitch), std::sin(c.pitch), -std::cos(c.yaw) * std::cos(c.pitch));
-    // A bit farther back when fast; it looks slightly down on the airplane, which sits a bit
-    // below the screen center with the aim above it.
+    // Free look (C) orbits around the airplane in the camera's own frame.
+    const glm::quat view = c.rot * glm::angleAxis(m_orbitYaw, glm::vec3(0, 1, 0)) *
+                           glm::angleAxis(std::clamp(m_orbitPitch, -1.4f, 1.4f), glm::vec3(1, 0, 0));
+    const glm::vec3 dir = view * glm::vec3(0, 0, -1), up = view * glm::vec3(0, 1, 0);
+    // A bit farther back when fast, and a little above, so the airplane sits slightly below the
+    // screen center and the aim circle has room ahead of it.
     const float dist = m_chaseDistance * (1.0f + 0.15f * fast);
-    glm::vec3 cam = c.anchor - dir * dist + glm::vec3(0, 0.18f * dist, 0);
+    glm::vec3 cam = c.anchor - dir * dist + up * (0.18f * dist);
     cam.y = std::max(cam.y, groundHeight(cam.x, cam.z) + 0.8f);
     m_camera.position = cam;
-    m_camera.orientation = glm::quatLookAt(dir, glm::vec3(0, 1, 0)) * glm::angleAxis(-c.roll, glm::vec3(0, 0, 1)) *
+    m_camera.orientation = view * glm::angleAxis(-c.roll, glm::vec3(0, 0, 1)) *
                            glm::angleAxis(shYaw, glm::vec3(0, 1, 0)) * glm::angleAxis(shPitch, glm::vec3(1, 0, 0));
 }
 
@@ -1105,9 +1139,8 @@ void SandboxApp::onUpdate(double dt) {
         if (keysFree && in.keyPressed(GLFW_KEY_M)) m_mouseAim = !m_mouseAim;
         m_freeLook = keysFree && in.keyDown(GLFW_KEY_C);
         if (m_mouseAim && !m_freeLook) {
-            // The mouse moves the aim; the camera follows it (free look springs back quickly).
-            m_aimYaw -= md.x * 0.0022f;
-            m_aimPitch = std::clamp(m_aimPitch - md.y * 0.0022f, glm::radians(-85.0f), glm::radians(85.0f));
+            // The mouse moves the aim on screen; the camera stays behind the nose (free look springs back quickly).
+            if (glm::dot(md, md) > 0.0f) moveAim(md);
             const float k = std::exp(-float(dt) * 8.0f);
             m_orbitYaw *= k;
             m_orbitPitch *= k;

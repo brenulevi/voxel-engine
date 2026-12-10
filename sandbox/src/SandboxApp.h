@@ -80,9 +80,10 @@ private:
     double m_lastOrbitInput = 0.0;
     double m_frameDt = 1.0 / 60.0;
     bool m_autopilot = false; // test pilot for unattended runs (PLANE_AUTO=1)
-    // Mouse aim (default): the mouse moves an aim point (yaw/pitch in the world, like the camera's),
-    // the camera looks along it, and the airplane's instructor flies towards it. Hold C to look
-    // around without moving the aim. M switches to direct keyboard flying with the chase camera.
+    // Mouse aim (default): the mouse moves an aim point on screen (stored as world yaw/pitch), the
+    // camera stays behind the airplane's nose, and the airplane's instructor flies towards the aim.
+    // Hold C to orbit around the airplane without moving the aim. M switches to direct keyboard
+    // flying with the chase camera.
     bool m_mouseAim = true;
     float m_aimYaw = 0.0f, m_aimPitch = 0.0f;
     bool m_freeLook = false;
@@ -91,10 +92,11 @@ private:
     // speed and shakes with G, stall buffet, ground roll and speed.
     struct AimCam {
         bool init = false;
-        float yaw = 0.0f, pitch = 0.0f, roll = 0.0f, fov = 70.0f;
+        float roll = 0.0f, fov = 70.0f;
+        glm::quat rot{1.0f, 0.0f, 0.0f, 0.0f}; // behind-the-nose view, before free look, bank roll and shake
         glm::vec3 anchor{0.0f}, anchorVel{0.0f};
         float shakeTime = 0.0f, shake = 0.0f;
-        float lagRate = 14.0f;    // how fast the view follows the aim (1/s)
+        float lagRate = 14.0f;    // how fast the view follows the nose (1/s)
         float spring = 5.0f;      // how stiffly the camera follows the airplane (rad/s)
         float bankFollow = 0.12f; // fraction of the airplane's bank the camera rolls with
         float speedFov = 10.0f;   // degrees wider at high speed
@@ -102,6 +104,7 @@ private:
         float baseFov = 70.0f;    // degrees (the FOV slider)
     } m_aimCam;
     glm::vec3 aimDirection() const;
+    void moveAim(glm::vec2 mouseDelta);
     void updateAimCamera(float alpha);
     void drawAimMarkers();
 
