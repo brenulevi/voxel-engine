@@ -1,8 +1,16 @@
-// Shared voxel raymarching code. Included by voxel.frag and voxel_shadow.frag.
+// Shared voxel raymarching code. Included by the voxel, glass, sun shadow and point shadow shaders.
 uniform usampler3D uVoxels;  // palette index per voxel, 0 = empty
 uniform vec3 uDims;
 uniform sampler2D uPalette;   // 256x1, sRGB -> linear on fetch
 uniform sampler2D uMaterials; // 256x1: roughness, metallic, emissive / 10, glass
+// Coarse occupancy for empty-space skipping (see GpuVolume): a texel of level l covers a
+// (4 << l)^3 brick of voxels; bit 0 = the brick holds any voxel, bit 1 = an opaque one.
+layout(binding = 16) uniform usampler3D uOccupancy;
+uniform int uSkipEmpty = 1; // 0 = plain per-voxel DDA (for comparisons)
+const uint kOccAny = 1u, kOccOpaque = 2u;
+#ifndef MARCH_STEP
+#define MARCH_STEP() // voxel.frag counts DDA iterations with this (fragment counters)
+#endif
 
 bool insideGrid(ivec3 c) {
     return all(greaterThanEqual(c, ivec3(0))) && all(lessThan(c, ivec3(uDims)));
@@ -34,8 +42,43 @@ vec2 intersectBox(vec3 ro, vec3 invD) {
     return vec2(max(max(tmin.x, tmin.y), tmin.z), min(min(tmax.x, tmax.y), tmax.z));
 }
 
+// Side in voxels of the biggest brick around cell (16, 8 or 4) with nothing matching mask in it,
+// or 0 when its 4^3 brick has something.
+int emptyBrickSize(ivec3 cell, uint mask) {
+    ivec3 b = cell >> 2;
+    // All three levels at once: they are tiny and cached, and this way the fetches overlap.
+    uint o0 = texelFetch(uOccupancy, b, 0).r, o1 = texelFetch(uOccupancy, b >> 1, 1).r, o2 = texelFetch(uOccupancy, b >> 2, 2).r;
+    return (o0 & mask) != 0u ? 0 : (o1 & mask) != 0u ? 4 : (o2 & mask) != 0u ? 8 : 16;
+}
+
+// Moves the DDA from a cell inside an empty brick of side bs to the first cell past the brick, the
+// one stepping voxel by voxel would reach: t = where the ray enters it, exitAxis = 1 on the axis of
+// the face it leaves through. Written without indexing vectors by a runtime axis: on NVIDIA that
+// moves them to local memory and made the skip slower than the voxel steps it saves.
+void skipBrick(vec3 ro, vec3 rd, vec3 invD, vec3 tDelta, ivec3 stp, int bs, inout ivec3 cell,
+               out vec3 tMax, out float t, out vec3 exitAxis) {
+    ivec3 lo = cell & ~(bs - 1), hi = lo + bs - 1;
+    bvec3 pos = greaterThan(stp, ivec3(0));
+    vec3 tb = (vec3(mix(lo, hi + 1, pos)) - ro) * invD; // exit planes of the brick
+    exitAxis = (tb.x < tb.y && tb.x < tb.z) ? vec3(1, 0, 0) : (tb.y < tb.z ? vec3(0, 1, 0) : vec3(0, 0, 1));
+    t = dot(tb, exitAxis);
+    ivec3 c = clamp(ivec3(floor(ro + rd * t)), lo, hi);
+    ivec3 e = ivec3(exitAxis);
+    c = c * (1 - e) + mix(lo - 1, hi + 1, pos) * e;
+    tMax = (vec3(c) + vec3(pos) - ro) * invD;
+    // floor() can land a cell off next to a voxel plane; settle the other two axes with the plane
+    // times the DDA itself uses, so the walk carries on exactly as if it had stepped there.
+    vec3 other = 1.0 - exitAxis;
+    vec3 fwd = other * vec3(lessThan(tMax, vec3(t))) * vec3(notEqual(c, mix(lo, hi, pos)));
+    vec3 back = other * (1.0 - fwd) * vec3(greaterThan(tMax - tDelta, vec3(t))) * vec3(notEqual(c, mix(hi, lo, pos)));
+    c += ivec3(fwd - back) * stp;
+    tMax += (fwd - back) * tDelta;
+    cell = c;
+}
+
 // DDA (Amanatides & Woo). Returns true on hit; cell/normal/t describe the first solid voxel.
 // With skipGlass, glass voxels are passed through (the opaque pass; glass is drawn afterwards).
+// Empty 16/8/4-voxel bricks are crossed in one step (same result as walking through them).
 bool march(vec3 ro, vec3 rd, float tStart, float tEnd, int maxSteps, bool skipGlass,
            out ivec3 cell, out vec3 normal, out float t) {
     vec3 invD = 1.0 / rd;
@@ -46,8 +89,23 @@ bool march(vec3 ro, vec3 rd, float tStart, float tEnd, int maxSteps, bool skipGl
     vec3 tMax = (vec3(cell) + max(vec3(stp), 0.0) - ro) * invD;
     t = tStart;
     normal = vec3(0.0);
+    uint mask = skipGlass ? kOccOpaque : kOccAny;
+    bool skip = uSkipEmpty != 0;
+    ivec3 brick = ivec3(-1); // 4^3 brick last found occupied
 
     for (int i = 0; i < maxSteps; ++i) {
+        MARCH_STEP();
+        if (skip && (cell >> 2) != brick) {
+            int bs = emptyBrickSize(cell, mask);
+            if (bs > 0) {
+                vec3 axis;
+                skipBrick(ro, rd, invD, tDelta, stp, bs, cell, tMax, t, axis);
+                normal = -vec3(stp) * axis;
+                if (t > tEnd || !insideGrid(cell)) return false;
+                continue;
+            }
+            brick = cell >> 2;
+        }
         uint v = voxelAt(cell);
         if (v != 0u && !(skipGlass && isGlass(v))) return true;
         if (tMax.x < tMax.y && tMax.x < tMax.z) {
@@ -97,8 +155,20 @@ bool marchShadow(vec3 ro, vec3 rd, float tStart, float tEnd, int maxSteps,
     vec3 tMax = (vec3(cell) + max(vec3(stp), 0.0) - ro) * invD;
     t = tStart;
     glassT = -1.0;
+    bool skip = uSkipEmpty != 0;
+    ivec3 brick = ivec3(-1);
 
     for (int i = 0; i < maxSteps; ++i) {
+        if (skip && (cell >> 2) != brick) {
+            int bs = emptyBrickSize(cell, kOccAny); // glass bricks are walked (they tint the light)
+            if (bs > 0) {
+                vec3 axis;
+                skipBrick(ro, rd, invD, tDelta, stp, bs, cell, tMax, t, axis);
+                if (t > tEnd || !insideGrid(cell)) return false;
+                continue;
+            }
+            brick = cell >> 2;
+        }
         uint v = voxelAt(cell);
         if (v != 0u) {
             if (!isGlass(v)) return true;

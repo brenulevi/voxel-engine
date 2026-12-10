@@ -7,9 +7,6 @@
 
 namespace voxel {
 
-namespace {
-glm::vec3 toLinear(glm::u8vec4 c) { return glm::pow(glm::vec3(c) / 255.0f, glm::vec3(2.2f)); }
-} // namespace
 
 // --- Generator -----------------------------------------------------------------
 
@@ -97,49 +94,124 @@ VoxelObject TerrainGenerator::generateTile(glm::ivec2 tile) const {
     obj.name = "terrain " + std::to_string(tile.x) + "," + std::to_string(tile.y);
     obj.setPalette(palette());
     obj.setData(std::move(voxels));
-    obj.smoothNormals = true;
+    obj.smoothNormals = m_s.smoothShading;
+    obj.terrainRole = VoxelObject::TerrainRole::Near;
     obj.position = glm::vec3((float(tile.x * T) + float(T) * 0.5f) * vs, (float(base) + float(dims.y) * 0.5f) * vs,
                              (float(tile.y * T) + float(T) * 0.5f) * vs);
     return obj;
 }
 
-std::vector<TerrainLodVertex> TerrainGenerator::generateLod(glm::ivec2 coord, float size, int quads) const {
-    auto lock = m_map.readLock();
-    const int N = quads + 1, W = N + 2; // heights with a one-sample border, for normals
-    const float step = size / float(quads);
-    const glm::vec2 origin = glm::vec2(coord) * size;
-    const glm::vec2 lo = m_map.minCorner(), hi = m_map.maxCorner();
-    // Vertices are clamped to the map, so edge tiles end exactly at the map border.
-    auto pos = [&](int i, int k) { return glm::clamp(origin + glm::vec2(float(i), float(k)) * step, lo, hi); };
-    std::vector<float> hm(size_t(W) * W);
-    for (int k = 0; k < W; ++k)
-        for (int i = 0; i < W; ++i) {
-            glm::vec2 p = pos(i - 1, k - 1);
-            hm[size_t(k) * W + i] = m_map.height(p.x, p.y);
-        }
-    auto H = [&](int i, int k) { return hm[size_t(k + 1) * W + (i + 1)]; };
+namespace {
+int floorDiv(int a, int b) { return a / b - ((a % b != 0) && ((a < 0) != (b < 0)) ? 1 : 0); }
+} // namespace
 
-    const Palette pal = palette();
-    // Deep enough to cover the height difference to a neighbor one level coarser.
-    const float skirt = step * 1.5f + 1.0f;
-    const int G = N + 2;
-    std::vector<TerrainLodVertex> verts(size_t(G) * G);
-    for (int gk = 0; gk < G; ++gk)
-        for (int gi = 0; gi < G; ++gi) {
-            const int i = glm::clamp(gi - 1, 0, N - 1), k = glm::clamp(gk - 1, 0, N - 1);
-            const bool isSkirt = gi == 0 || gk == 0 || gi == G - 1 || gk == G - 1;
-            const glm::vec2 p = pos(i, k);
-            const float h = H(i, k);
-            const float dx = H(i + 1, k) - H(i - 1, k), dz = H(i, k + 1) - H(i, k - 1);
-            const float slope = std::max(std::abs(dx), std::abs(dz)) / (2.0f * step);
-            TerrainLodVertex& v = verts[size_t(gk) * G + gi];
-            // Slightly below the voxels, so where the two meet the voxel edge overlaps the mesh
-            // instead of leaving a gap you can see the sky through.
-            v.position = {p.x, h - 0.25f - (isSkirt ? skirt : 0.0f), p.y};
-            v.normal = glm::normalize(glm::vec3(-dx, 2.0f * step, -dz));
-            v.color = toLinear(pal.colors[surfaceKind(p.x, p.y, h, slope)]);
+VoxelObject TerrainGenerator::generateLod(int level, glm::ivec2 coord, const std::vector<Damage>& damage) const {
+    const int T = m_s.tileVoxels;             // near tile width, in near voxels
+    const int F = m_s.farTileColumns;         // far tile width, in far voxels
+    const int k = 1 << level;                 // near voxels per far voxel, per axis
+    const float vs = m_s.voxelSize, s = vs * float(k);
+    const int W = F + 2;
+
+    auto colX = [&](int i) { return (float(coord.x * F + i) + 0.5f) * s; };
+    auto colZ = [&](int j) { return (float(coord.y * F + j) + 0.5f) * s; };
+    std::vector<float> hm(size_t(W) * W);
+    {
+        auto lock = m_map.readLock();
+        for (int j = 0; j < W; ++j)
+            for (int i = 0; i < W; ++i) hm[size_t(j) * W + i] = m_map.height(colX(i - 1), colZ(j - 1));
+    }
+    auto H = [&](int i, int j) { return hm[size_t(j + 1) * W + (i + 1)]; };
+
+    // Column tops in far-voxel rows (rounded, so the surface stays within half a voxel of the map).
+    constexpr int kNone = std::numeric_limits<int>::min();
+    std::vector<int> top(size_t(F) * F, kNone);
+    int minTop = std::numeric_limits<int>::max(), maxTop = std::numeric_limits<int>::min();
+    for (int j = 0; j < F; ++j)
+        for (int i = 0; i < F; ++i) {
+            if (!m_map.contains(colX(i), colZ(j))) continue;
+            const int t = int(std::floor(H(i, j) / s + 0.5f));
+            top[size_t(j) * F + i] = t;
+            minTop = std::min(minTop, t);
+            maxTop = std::max(maxTop, t);
         }
-    return verts;
+    if (maxTop == kNone) return VoxelObject(glm::ivec3(1), s); // fully outside the map
+
+    // Damage can dig below the heightmap's lowest point: keep the tile closed under it.
+    for (const auto& d : damage) {
+        const int fineBase = int(std::lround(d.position.y / vs - float(d.dims.y) * 0.5f));
+        minTop = std::min(minTop, int(std::floor(float(fineBase) / float(k))));
+    }
+    // Only a thin skin under the lowest column: the 3D texture holds every row from base to the
+    // highest column, so this decides most of a far tile's memory.
+    const int skin = std::max(2, m_s.farSkinRows);
+    const int base = minTop - skin;
+    const glm::ivec3 dims(F, std::max(1, maxTop - base), F);
+    auto at = [&](int x, int y, int z) -> size_t { return size_t(x) + size_t(F) * (size_t(y) + size_t(dims.y) * size_t(z)); };
+
+    std::vector<uint8_t> voxels(size_t(dims.x) * dims.y * dims.z, 0);
+    const int underRows = std::max(1, int(0.5f / s));
+    for (int j = 0; j < F; ++j)
+        for (int i = 0; i < F; ++i) {
+            if (top[size_t(j) * F + i] == kNone) continue;
+            const float h = H(i, j);
+            const float slope = std::max(std::abs(H(i + 1, j) - H(i - 1, j)), std::abs(H(i, j + 1) - H(i, j - 1))) / (2.0f * s);
+            const uint8_t surf = surfaceKind(colX(i), colZ(j), h, slope);
+            const uint8_t under = (surf == Sand) ? Sand : (surf == Stone || surf == Snow) ? Stone : Dirt;
+            const int rows = top[size_t(j) * F + i] - base;
+            for (int y = 0; y < rows; ++y) {
+                const int depth = rows - 1 - y;
+                voxels[at(i, y, j)] = depth == 0 ? surf : depth <= underRows ? under : uint8_t(Stone);
+            }
+        }
+
+    // Carve in the damage: a far voxel over a damaged near tile is solid if at least half of the
+    // near voxels inside it are (below the near tile counts as solid ground, above it as air).
+    // Far voxels bigger than a whole near tile (level > 6 at 64 voxels a tile) are left alone.
+    // Both are powers of two, so a near tile covers exactly n x n far columns.
+    if (k <= T)
+        for (const auto& d : damage) {
+            const std::vector<uint8_t>& src = *d.voxels;
+            const int fineBase = int(std::lround(d.position.y / vs - float(d.dims.y) * 0.5f));
+            // Near tile origin in far columns (floor division: tiles west/south of the origin have
+            // negative coordinates), relative to this far tile.
+            const glm::ivec2 c0(floorDiv(d.tile.x * T, k) - coord.x * F, floorDiv(d.tile.y * T, k) - coord.y * F);
+            const int n = T / k; // far columns across one near tile
+            for (int cj = 0; cj < n; ++cj)
+                for (int ci = 0; ci < n; ++ci) {
+                    const int i = c0.x + ci, j = c0.y + cj;
+                    if (i < 0 || j < 0 || i >= F || j >= F || top[size_t(j) * F + i] == kNone) continue;
+                    for (int y = 0; y < dims.y; ++y) {
+                        const int fy0 = (base + y) * k - fineBase; // first near row inside, tile-relative
+                        if (fy0 >= d.dims.y) break;                // all above the near tile: unchanged
+                        if (fy0 + k <= 0) continue;                // all below it: solid ground, unchanged
+                        int solid = 0, counts[8] = {};
+                        for (int fz = 0; fz < k; ++fz)
+                            for (int fy = 0; fy < k; ++fy)
+                                for (int fx = 0; fx < k; ++fx) {
+                                    const int yy = fy0 + fy;
+                                    uint8_t v;
+                                    if (yy < 0) v = Stone;
+                                    else if (yy >= d.dims.y) v = 0;
+                                    else v = src[size_t(ci * k + fx) + size_t(T) * (size_t(yy) + size_t(d.dims.y) * size_t(cj * k + fz))];
+                                    if (v) { ++solid; ++counts[v & 7]; }
+                                }
+                        uint8_t& out = voxels[at(i, y, j)];
+                        if (solid * 2 < k * k * k) { out = 0; continue; }
+                        if (out == 0) out = uint8_t(std::max_element(counts + 1, counts + 8) - counts);
+                    }
+                }
+        }
+
+    VoxelObject obj(dims, s);
+    obj.name = "terrain lod" + std::to_string(level) + " " + std::to_string(coord.x) + "," + std::to_string(coord.y);
+    obj.setPalette(palette());
+    obj.setData(std::move(voxels));
+    obj.smoothNormals = m_s.smoothShading;
+    obj.terrainRole = VoxelObject::TerrainRole::Far;
+    obj.position = glm::vec3((float(coord.x * F) + float(F) * 0.5f) * s, (float(base) + float(dims.y) * 0.5f) * s,
+                             (float(coord.y * F) + float(F) * 0.5f) * s);
+    obj.prevPosition = obj.position;
+    return obj;
 }
 
 // --- Streaming -------------------------------------------------------------------
@@ -166,7 +238,19 @@ void Terrain::reset() {
     m_stats = {};
 }
 
+glm::vec2 Terrain::fadeRange() const {
+    // A point is surely inside a loaded tile if a tile center within nearRadius is no farther
+    // than half a tile diagonal away.
+    const float end = std::max(1.0f, m_settings.nearRadius - tileSize() * 0.75f);
+    return {std::max(0.0f, end - m_settings.fadeWidth), end};
+}
+
 bool Terrain::tileLoaded(glm::ivec2 tile) const { return m_loaded.count(key(tile)) != 0; }
+
+const VoxelObject* Terrain::tileObject(glm::ivec2 tile) const {
+    const auto it = m_loaded.find(key(tile));
+    return it == m_loaded.end() ? nullptr : it->second.object;
+}
 
 std::vector<glm::ivec2> Terrain::loadedTiles() const {
     std::vector<glm::ivec2> out;
@@ -185,7 +269,7 @@ void Terrain::addTile(Scene& scene, glm::ivec2 tile, VoxelObject&& object, size_
     auto t0 = Clock::now();
     if (object.solidCount() == 0) return;
     VoxelObject& o = scene.add(std::move(object), BodyType::Static);
-    m_loaded[key(tile)] = {&o, generatedSolid == 0 ? o.solidCount() : generatedSolid};
+    m_loaded[key(tile)] = {&o, generatedSolid == 0 ? o.solidCount() : generatedSolid, o.solidCount()};
     m_stats.lastAddMs = std::chrono::duration<float, std::milli>(Clock::now() - t0).count();
 }
 
@@ -231,6 +315,8 @@ void Terrain::update(Scene& scene, glm::vec3 focus) {
         auto lock = m_map->readLock();
         altitude = std::max(0.0f, focus.y - m_map->height(f.x, f.y));
     }
+    m_focus = f;
+    m_altitude = altitude;
     auto dist = [&](glm::ivec2 t) {
         const glm::vec2 d = (glm::vec2(t) + 0.5f) * ts - f;
         return std::sqrt(glm::dot(d, d) + altitude * altitude);
@@ -249,11 +335,18 @@ void Terrain::update(Scene& scene, glm::vec3 focus) {
         VoxelObject* o = it->second.object;
         const bool exists = scene.contains(o);
         if (exists && dist(unkey(it->first)) <= keepRadius) {
+            // Damaged since the far tiles last looked: rebuild the far tiles over it.
+            if (o->solidCount() != it->second.lastSolid) {
+                it->second.lastSolid = o->solidCount();
+                const glm::vec2 a = glm::vec2(unkey(it->first)) * ts;
+                markLodDirty(a, a + ts);
+            }
             ++it;
             continue;
         }
         if (exists) {
-            if (o->solidCount() != it->second.generatedSolid) m_edits[it->first] = {o->dims(), o->position, o->data()};
+            if (o->solidCount() != it->second.generatedSolid)
+                m_edits[it->first] = {o->dims(), o->position, std::make_shared<const std::vector<uint8_t>>(o->data())};
             scene.remove(o);
         }
         it = m_loaded.erase(it);
@@ -292,9 +385,10 @@ void Terrain::update(Scene& scene, glm::vec3 focus) {
             VoxelObject o(e->second.dims, m_settings.voxelSize);
             o.name = "terrain " + std::to_string(t.x) + "," + std::to_string(t.y) + " (damaged)";
             o.setPalette(TerrainGenerator::palette());
-            o.setData(std::move(e->second.voxels));
+            o.setData(*e->second.voxels);
             o.position = e->second.position;
-            o.smoothNormals = true;
+            o.smoothNormals = m_settings.smoothShading;
+            o.terrainRole = VoxelObject::TerrainRole::Near;
             m_edits.erase(e);
             addTile(scene, t, std::move(o), std::numeric_limits<size_t>::max());
             ++added;
@@ -310,6 +404,27 @@ void Terrain::update(Scene& scene, glm::vec3 focus) {
     m_stats.generatingTiles = int(m_pending.size());
     m_stats.editedTiles = int(m_edits.size());
     m_stats.lodTiles = int(m_lod.size());
+    m_lodObjects.clear();
+    for (auto& [k, t] : m_lod)
+        if (t.object && t.object->solidCount() > 0) m_lodObjects.push_back(t.object.get());
+}
+
+std::vector<TerrainGenerator::Damage> Terrain::damageFor(uint64_t k) const {
+    std::vector<TerrainGenerator::Damage> out;
+    if ((1 << lodLevel(k)) > m_settings.tileVoxels) return out; // far voxels bigger than a near tile
+    const Box b = lodBox(k);
+    const float ts = tileSize();
+    auto inside = [&](glm::ivec2 t) {
+        const glm::vec2 a = glm::vec2(t) * ts;
+        return a.x >= b.min.x - 0.01f && a.y >= b.min.y - 0.01f && a.x + ts <= b.max.x + 0.01f && a.y + ts <= b.max.y + 0.01f;
+    };
+    for (const auto& [tk, e] : m_edits)
+        if (inside(unkey(tk))) out.push_back({unkey(tk), e.dims, e.position, e.voxels});
+    for (const auto& [tk, l] : m_loaded)
+        if (l.object->solidCount() != l.generatedSolid && inside(unkey(tk)))
+            out.push_back({unkey(tk), l.object->dims(), l.object->position,
+                           std::make_shared<const std::vector<uint8_t>>(l.object->data())});
+    return out;
 }
 
 Terrain::Box Terrain::lodBox(uint64_t k) const {
@@ -325,7 +440,10 @@ void Terrain::selectLod(int level, glm::ivec2 coord, glm::vec2 focus, float alti
     const glm::vec2 d = glm::max(glm::max(a - focus, focus - b), glm::vec2(0.0f));
     const float dist = std::sqrt(glm::dot(d, d) + altitude * altitude);
     if (dist > m_settings.farRadius) return;
-    if (level > 0 && dist < size * m_settings.lodDetail) {
+    // Split while this level's voxels would look bigger than lodPixels: the angle one voxel spans
+    // at the tile's nearest point, against the angle one pixel spans.
+    const float pixelAngle = 2.0f * std::tan(m_fovY * 0.5f) / float(m_viewportHeight);
+    if (level > 1 && lodVoxelSize(level) > dist * pixelAngle * m_settings.lodPixels) {
         for (int z = 0; z < 2; ++z)
             for (int x = 0; x < 2; ++x) selectLod(level - 1, coord * 2 + glm::ivec2(x, z), focus, altitude, out);
         return;
@@ -343,7 +461,7 @@ void Terrain::updateLod(glm::vec3 focus) {
     }
 
     // 1. Which tiles we want: walk the quadtree down from tiles big enough that a few cover the map.
-    int top = 0;
+    int top = 1;
     const glm::vec2 extent = m_map->size();
     while (top < kMaxLodLevel && lodTileSize(top) * 3.0f < std::max(extent.x, extent.y)) ++top;
     std::vector<uint64_t> want;
@@ -365,8 +483,8 @@ void Terrain::updateLod(glm::vec3 focus) {
     };
     auto isReady = [&](uint64_t k) { return m_lod.count(k) || m_lodReady.count(k); };
 
-    // 2. Map edits: regenerate the far tiles under them (keeping the old mesh until the new one
-    //    is ready), at most ten times a second while brushing.
+    // 2. Map edits and damage: regenerate the far tiles over them (keeping the old tile until the
+    //    new one is ready), at most ten times a second.
     if (!m_lodEdits.empty()) {
         for (const auto& r : m_lodEdits)
             for (auto* tiles : {&m_lod, &m_lodReady})
@@ -379,9 +497,8 @@ void Terrain::updateLod(glm::vec3 focus) {
     auto launch = [&](uint64_t k) {
         const int level = lodLevel(k);
         const glm::ivec2 c = lodCoord(k);
-        const float size = lodTileSize(level);
-        m_lodPending.emplace(k, std::async(std::launch::async, [this, c, size] {
-            return m_generator.generateLod(c, size, kLodQuads);
+        m_lodPending.emplace(k, std::async(std::launch::async, [this, level, c, damage = damageFor(k)] {
+            return m_generator.generateLod(level, c, damage);
         }));
     };
     if (!m_lodDirty.empty() && std::chrono::duration<float>(Clock::now() - m_lastLodRegen).count() > 0.1f) {
@@ -394,14 +511,14 @@ void Terrain::updateLod(glm::vec3 focus) {
         m_lastLodRegen = Clock::now();
     }
 
-    // 3. Collect finished meshes.
+    // 3. Collect finished tiles.
     for (auto it = m_lodPending.begin(); it != m_lodPending.end();) {
         if (it->second.wait_for(0s) != std::future_status::ready) { ++it; continue; }
         const uint64_t k = it->first;
-        auto verts = it->second.get();
+        auto object = std::make_unique<VoxelObject>(it->second.get());
         it = m_lodPending.erase(it);
         if (!wanted.count(k)) continue;
-        LodTile tile{lodCoord(k), lodLevel(k), m_nextLodId++, std::move(verts)};
+        LodTile tile{lodCoord(k), lodLevel(k), std::move(object)};
         if (auto shown = m_lod.find(k); shown != m_lod.end()) shown->second = std::move(tile); // edited
         else m_lodReady[k] = std::move(tile);
     }

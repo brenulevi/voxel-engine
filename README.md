@@ -42,7 +42,7 @@ Use `release` instead of `debug` for an optimized build. Debug builds enable Ope
 
 ## Sandbox controls
 
-- Hold right mouse: look around
+- Mouse looks around all the time (cursor hidden). Tab frees the cursor to use the panels; then hold right mouse to look. Tab again goes back
 - WASD move, Q/E down/up, Shift faster, scroll (while looking) changes speed
 - Left click sets off a blast where you point (at the crosshair while looking around)
 - F throws a crate, P pauses physics
@@ -210,17 +210,24 @@ ground within `nearRadius` (40 m, counting height above the ground) of the camer
   Damage is remembered when a tile streams out and back in. It isn't saved to the map file.
 - **Background work.** Tiles are generated on background threads. Adding one (connectivity and
   physics shape) costs about 5-7 ms on the main thread in release, and at most 2 are added per frame.
-- **Far mesh.** Beyond the voxel tiles the ground is a height mesh with the same lighting, out to
-  `farRadius` (20 km, so all of an 8 km map). It's a quadtree of tiles with 64 x 64 quads each:
-  51.2 m tiles (0.8 m quads) near the camera, doubling in size each level out (about 3.3 km at
-  level 6), split when the camera is closer than `lodDetail` (2) times a tile's size. Height above
-  the ground counts as distance, so from a plane it's coarser. About 200-300 tiles cover the map.
-  Each tile has a skirt hanging below its edges to hide cracks between levels, and old tiles stay
-  until all their replacements are ready, so there are no holes while you move. The mesh hides
-  itself wherever a voxel tile is loaded.
+- **Far voxels (voxel LOD).** Beyond the near tiles the ground is still voxels, just bigger:
+  a quadtree of draw-only tiles, each 64 x 64 columns, whose voxel size doubles each level
+  (20 cm at level 1, 1.6 m at level 4, 6.4 m at level 6). A tile splits when the camera is closer
+  than `lodDetail` (1.5) times its size, so far voxels are about 1/100 of their distance across
+  (1 m voxels at ~100 m). Height above the ground counts as distance. About 300 tiles cover an
+  8 km map. They aren't in the Scene (no physics); the renderer draws them from
+  `Terrain::lodObjects()` with the same shading and sun shadows, and skips ones off screen.
+  Old tiles stay until all their replacements are ready, so there are no holes while you move.
+- **Craters at a distance.** Far tiles are built from the map plus any damaged near tiles: a big
+  voxel is solid if at least half of the 10 cm voxels inside it still are. Damage rebuilds the far
+  tiles over it (at most ten times a second). Coming back close restores the full 10 cm crater.
+- **Near-to-far blend.** Over the last 8 m of the near area (`fadeWidth`) the near voxels drop out
+  pixel by pixel (dithered) and the far voxels under them show through. Far tiles hide where near
+  tiles are fully shown, using a mask of loaded near tiles.
 - **Editing.** When the map changes, voxel tiles under the edit are removed at once, so the mesh
   previews the new shape. They're rebuilt once you pause for 0.35 s.
-- **Smooth shading.** Terrain tiles set `VoxelObject::smoothNormals`. It shades with the local
+- **Smooth shading (off by default).** `TerrainSettings::smoothShading` sets `VoxelObject::smoothNormals`
+  on terrain tiles. It shades with the local
   slope instead of the cube faces, so the 10 cm steps of a gentle hill don't show up as dark stripes.
 
 **Rendering at distance.** The camera uses reversed-Z depth (depth 1 near, 0 far, with
@@ -229,5 +236,5 @@ against each other with a 0.05 m near plane and a 20 km far plane. Shaders that 
 treat bigger as nearer. Fog is exponential height fog (`fogDensity` at y = 0, `fogHeightFalloff`),
 light enough to see across the map and thinner from high up.
 
-Limits: no undo yet, terrain doesn't cast shadows from the far mesh, and dynamic objects resting
+Limits: no undo yet, damage isn't saved in the map file, and dynamic objects resting
 on ground you are brushing can drop until the tiles are rebuilt.

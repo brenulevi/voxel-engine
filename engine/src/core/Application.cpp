@@ -57,11 +57,15 @@ void Application::run() {
         glViewport(0, 0, fb.x, fb.y);
         onRender(accumulator / dt);
 
+        const double tImgui = glfwGetTime();
         m_imgui->beginFrame();
         onImGui();
         m_imgui->endFrame();
+        const double tSwap = glfwGetTime();
+        m_imguiMs = float((tSwap - tImgui) * 1000.0);
 
         m_window->swapBuffers();
+        m_swapMs = float((glfwGetTime() - tSwap) * 1000.0);
     }
 
     onShutdown();

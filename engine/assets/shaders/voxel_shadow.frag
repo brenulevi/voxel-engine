@@ -13,6 +13,12 @@ uniform vec3 uLightDirLocal; // direction the light travels, in grid space, norm
 uniform int uTintPass;
 
 layout(location = 0) out vec4 outTint;
+#ifdef VOXEL_FRONT_FACES
+// voxel_shadow_front.frag: front faces (as seen from the sun) are rasterized and the ray starts on
+// them, so the hit is never nearer the light than the face. With normal Z and GL_LESS the depth
+// written is >= the rasterized depth; declaring that keeps early depth testing on.
+layout(depth_greater) out float gl_FragDepth;
+#endif
 
 void main() {
     vec3 rd = safeDir(uLightDirLocal);

@@ -2,6 +2,7 @@
 #include "voxel/world/Palette.h"
 #include "voxel/world/TerrainMap.h"
 #include "voxel/world/VoxelObject.h"
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <future>
@@ -20,33 +21,39 @@ struct TerrainSettings {
     int tileVoxels = 64;          // footprint of one voxel tile, in voxels (6.4 m at 10 cm)
     float nearRadius = 40.0f;     // full-detail, destructible voxel tiles out to here (m, counting
                                   // height above the ground, so none load while flying high)
-    float farRadius = 20000.0f;   // far mesh out to here (m); the default reaches across an 8 km map
-    float lodDetail = 2.0f;       // far mesh: a tile splits into 4 finer ones when the camera is
-                                  // closer than lodDetail x its size. Higher = more triangles.
-    float skinDepth = 3.0f;       // voxels kept below the lowest surface point of a tile (m)
+    float farRadius = 20000.0f;   // far voxels out to here (m); the default reaches across an 8 km map
+    float lodPixels = 2.0f;       // far voxels: a tile splits into 4 finer ones while its voxels would
+                                  // look bigger than this many pixels on screen (see setView)
+    int farTileColumns = 64;      // footprint of one far tile, in its own voxels (any level)
+    float skinDepth = 3.0f;       // voxels kept below the lowest surface point of a near tile (m)
+    int farSkinRows = 3;          // far tiles: voxels kept below their lowest column, enough to close
+                                  // gaps against a coarser neighbour
+    float fadeWidth = 8.0f;       // near tiles blend into the far voxels over this band at the edge (m)
+    bool smoothShading = false;   // shade terrain with the slope instead of cube faces (not cubic)
     float rebuildDelay = 0.35f;   // after an edit, wait this long (s) before rebuilding voxel tiles there
     int maxTilesAddedPerFrame = 2;
     int maxTilesGenerating = 4;   // background threads generating voxel tiles at once
-    int maxLodGenerating = 8;     // background threads generating far mesh tiles at once
+    int maxLodGenerating = 8;     // background threads generating far tiles at once
 };
 
-struct TerrainLodVertex {
-    glm::vec3 position;
-    glm::vec3 normal;
-    glm::vec3 color; // linear
-};
-
-// Turns a TerrainMap into voxels and meshes. Thread-safe (reads the map under its read lock).
+// Turns a TerrainMap into voxels. Thread-safe (reads the map under its read lock).
 class TerrainGenerator {
 public:
     TerrainGenerator(const TerrainSettings& settings, const TerrainMap& map);
 
     // Voxel tile with the given tile coordinate; columns outside the map are left empty.
     VoxelObject generateTile(glm::ivec2 tile) const;
-    // Far-terrain mesh vertices for one LOD tile of `size` meters with `quads` quads per side:
-    // a (quads + 3)^2 grid whose outer ring is a skirt hanging below the edge, which hides the
-    // cracks where tiles of different detail meet.
-    std::vector<TerrainLodVertex> generateLod(glm::ivec2 coord, float size, int quads) const;
+    // Damaged near tile, to carve into far tiles so craters show from a distance.
+    struct Damage {
+        glm::ivec2 tile;                                  // near tile coordinate
+        glm::ivec3 dims;
+        glm::vec3 position;                               // object center
+        std::shared_ptr<const std::vector<uint8_t>> voxels;
+    };
+    // Far tile at LOD `level` (1+): farTileColumns^2 columns of voxels 2^level times bigger than near
+    // voxels. Heights come from the map; where `damage` overlaps, each big voxel is solid if most
+    // of the small voxels inside it still are.
+    VoxelObject generateLod(int level, glm::ivec2 coord, const std::vector<Damage>& damage) const;
     static Palette palette();
 
     // Palette indices.
@@ -67,12 +74,14 @@ private:
 // bedrock layer. Tiles are generated on background threads and added a couple per frame.
 // When a tile streams out, its voxels are remembered if it was damaged, so craters come back.
 //
-// Farther out, the ground is a height mesh (LodTile) that the renderer draws with the same
-// lighting. It hides itself wherever a voxel tile is loaded. The mesh is a quadtree: every tile
-// has the same number of vertices, and tiles get twice as big each level away from the camera
-// (51.2 m at level 0, about 3.3 km at level 6), so the whole of a big map is drawn with roughly
-// a hundred tiles. Height above the ground counts as distance, so from a plane it gets coarser.
-// When the camera moves, old tiles stay until all the tiles replacing them are ready.
+// Farther out, the ground is still voxels, just bigger ones (voxel LOD). Far tiles form a
+// quadtree: every tile has the same farTileColumns^2 columns, and each level down halves the
+// voxel size (20 cm at level 1, 1.6 m at level 4, 6.4 m at level 6). A tile splits while its voxels
+// would look bigger than lodPixels on screen. Height above the ground counts as distance.
+// Far tiles are drawn only (no physics) and aren't in the Scene; the renderer gets them from
+// lodObjects(). They're built from the map plus any damaged near tiles, so craters stay visible
+// with less detail. When the camera moves, old tiles stay until all their replacements are
+// ready. Near tiles dither into the far tiles over `fadeWidth` at the edge of the near area.
 //
 // When the map is edited, the voxel tiles under the edit are removed at once (the far mesh shows
 // the new shape meanwhile) and rebuilt once editing there pauses for `rebuildDelay`.
@@ -85,6 +94,9 @@ public:
 
     // Call once per frame. Streams tiles in and out of the scene around `focus`.
     void update(Scene& scene, glm::vec3 focus);
+    // The camera's vertical field of view (radians) and the viewport height (pixels), for picking
+    // far-voxel sizes by how big they look on screen. Call before update() when either changes.
+    void setView(float fovY, int viewportHeight) { m_fovY = fovY; m_viewportHeight = std::max(viewportHeight, 1); }
     // Forget all loaded tiles (call after Scene::clear()). Also drops remembered damage.
     void reset();
 
@@ -93,23 +105,30 @@ public:
     const TerrainSettings& settings() const { return m_settings; }
     float tileSize() const { return float(m_settings.tileVoxels) * m_settings.voxelSize; }
     bool tileLoaded(glm::ivec2 tile) const;
+    // The voxel tile's object (in the scene), or nullptr while it isn't loaded.
+    const VoxelObject* tileObject(glm::ivec2 tile) const;
+
+    // Cross-fade between voxel tiles and the far mesh, for the renderer: distances (from the
+    // focus x/z, with height above the ground counted in) where voxels start and finish fading.
+    // The band ends inside the area where tiles are always loaded.
+    glm::vec2 fadeRange() const;
+    glm::vec2 fadeFocus() const { return m_focus; }
+    float fadeAltitude() const { return m_altitude; }
     std::vector<glm::ivec2> loadedTiles() const;
 
-    // --- Far terrain mesh ----------------------------------------------------
-    using LodVertex = TerrainLodVertex;
-    static constexpr int kLodTilesPerSide = 8;   // a level-0 LOD tile covers 8 x 8 voxel tiles (51.2 m)
-    static constexpr int kLodQuads = 64;         // quads per LOD tile side (0.8 m apart at level 0)
-    static constexpr int kLodGrid = kLodQuads + 3; // vertices per side, with the skirt
-    static constexpr int kMaxLodLevel = 8;
+    // --- Far voxel tiles ------------------------------------------------------
+    static constexpr int kMaxLodLevel = 12;
     struct LodTile {
         glm::ivec2 coord;                  // in units of this level's tile size
         int level = 0;
-        uint64_t id;                       // unique per generated mesh
-        std::vector<LodVertex> vertices;   // kLodGrid^2, row-major in z then x
+        std::unique_ptr<VoxelObject> object;
     };
-    // The tiles to draw. They never overlap.
-    const std::unordered_map<uint64_t, LodTile>& lodTiles() const { return m_lod; }
-    float lodTileSize(int level = 0) const { return tileSize() * kLodTilesPerSide * float(1 << level); }
+    // Far tiles to draw. They never overlap each other. The renderer uploads them (so the
+    // pointers aren't const); don't keep them past the next update().
+    const std::vector<VoxelObject*>& lodObjects() const { return m_lodObjects; }
+    // Far voxel size and far tile size at a level: farTileColumns voxels of voxelSize * 2^level.
+    float lodVoxelSize(int level) const { return m_settings.voxelSize * float(1 << level); }
+    float lodTileSize(int level) const { return float(m_settings.farTileColumns) * lodVoxelSize(level); }
 
     struct Stats {
         int loadedTiles = 0;
@@ -136,6 +155,8 @@ private:
     }
     struct Box { glm::vec2 min, max; };
     Box lodBox(uint64_t k) const;
+    std::vector<TerrainGenerator::Damage> damageFor(uint64_t lodKey) const;
+    void markLodDirty(glm::vec2 min, glm::vec2 max) { m_lodEdits.push_back({min, max}); }
     void selectLod(int level, glm::ivec2 coord, glm::vec2 focus, float altitude, std::vector<uint64_t>& out) const;
     bool tileInMap(glm::ivec2 tile, float size) const;
     void addTile(Scene& scene, glm::ivec2 tile, VoxelObject&& object, size_t generatedSolid);
@@ -146,11 +167,12 @@ private:
     struct Loaded {
         VoxelObject* object;
         size_t generatedSolid; // to tell whether it was damaged (SIZE_MAX: restored from damage)
+        size_t lastSolid = 0;  // solid count when far tiles last saw it
     };
     struct Edited {
         glm::ivec3 dims;
         glm::vec3 position;
-        std::vector<uint8_t> voxels;
+        std::shared_ptr<const std::vector<uint8_t>> voxels;
     };
 
     std::shared_ptr<TerrainMap> m_map;
@@ -163,13 +185,17 @@ private:
     std::unordered_map<uint64_t, LodTile> m_lod;                  // shown
     std::unordered_map<uint64_t, LodTile> m_lodReady;             // generated, waiting to be shown
     std::vector<TerrainMap::Rect> m_lodEdits;                     // map edits not yet applied to far tiles
-    std::unordered_map<uint64_t, std::future<std::vector<LodVertex>>> m_lodPending;
+    std::unordered_map<uint64_t, std::future<VoxelObject>> m_lodPending;
     std::unordered_set<uint64_t> m_lodDirty;                      // far tiles to regenerate
     Clock::time_point m_lastLodRegen{};
     std::vector<std::future<VoxelObject>> m_discardTiles;          // results nobody wants any more
-    std::vector<std::future<std::vector<LodVertex>>> m_discardLod;
-    uint64_t m_nextLodId = 1;
+    std::vector<std::future<VoxelObject>> m_discardLod;
+    std::vector<VoxelObject*> m_lodObjects;
     Stats m_stats;
+    glm::vec2 m_focus{0.0f};
+    float m_altitude = 0.0f;
+    float m_fovY = 1.2217305f; // 70 degrees
+    int m_viewportHeight = 900;
 };
 
 } // namespace voxel

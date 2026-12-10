@@ -24,12 +24,13 @@ public:
     glm::mat4 projection(float aspect) const;
 };
 
-// Editor-style fly controls: hold right mouse to look, WASD to move,
+// Fly controls: mouse to look (always, or while holding right mouse), WASD to move,
 // Q/E down/up, Shift faster, scroll wheel changes speed.
 class FlyCameraController {
 public:
     float speed = 8.0f;
     float sensitivity = 0.0025f;
+    bool holdToLook = true; // false: always look and move, no right mouse needed
 
     // Returns true while the controller wants the cursor captured.
     bool update(Camera& camera, const Input& input, float dt);

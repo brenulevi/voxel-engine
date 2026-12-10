@@ -51,6 +51,10 @@ public:
     bool dynamic = false;
     // Render hint: shade with the local surface direction instead of cube faces (terrain).
     bool smoothNormals = false;
+    // Render hint for terrain tiles (see Terrain): Near tiles dither out at the edge of the near
+    // area, Far (LOD) tiles hide where near tiles are fully shown.
+    enum class TerrainRole : uint8_t { None, Near, Far };
+    TerrainRole terrainRole = TerrainRole::None;
 
     // --- Grid access -----------------------------------------------------
     glm::ivec3 dims() const { return m_dims; }

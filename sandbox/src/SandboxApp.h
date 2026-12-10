@@ -80,6 +80,7 @@ private:
     std::optional<glm::vec3> m_brushHit;
     voxel::VoxelObject* m_selected = nullptr;
     bool m_paused = false;
+    bool m_freeCursor = false; // Tab: show the cursor for the panels (then hold RMB to look)
 
     float m_carveRadius = 0.6f;
     float m_throwSpeed = 25.0f;
@@ -89,4 +90,52 @@ private:
     bool m_showDebug = true;
     bool m_showImGuiDemo = false;
     float m_fpsSmoothed = 0.0f;
+
+    // --- Profiling ------------------------------------------------------------
+    // CPU timings in ms (last frame) are always measured; GPU timings need
+    // m_renderSettings.gpuTimers ("GPU timers" in the debug panel). Environment variables, for
+    // runs without input (any of them turns the GPU timers on):
+    //   PROFILE_CAM="x,y,z,yawDeg,pitchDeg"  camera set every frame
+    //   PROFILE_CAM_AGL=1        y in PROFILE_CAM is meters above the terrain at x, z
+    //   PROFILE_LOG=1            one line a second: fps, frame ms, CPU/GPU timings, counts
+    //   PROFILE_SHADOWS=0, PROFILE_SSAO=0, PROFILE_FAR_SHADOWS=0, PROFILE_LOD_DETAIL=1.0,
+    //   PROFILE_VSYNC=0|1, PROFILE_EARLYZ=0, PROFILE_SHADOW_CACHE=0,
+    //   PROFILE_SKIP=0 (empty-space skipping), PROFILE_SELF_SHADOWS=0, PROFILE_SHOW_NORMALS=1
+    //                            override those settings at startup
+    void readProfileEnv();
+    void applyProfileCamera();
+    void profileFrame(double dt); // accumulates, and logs once a second with PROFILE_LOG
+    void profilerUI();
+    void saveScreenshot(const std::string& path); // BMP; PROFILE_SCREENSHOT=path, PROFILE_SCREENSHOT_T=seconds (40)
+    std::string m_screenshotPath;
+    double m_screenshotTime = 40.0;
+    int m_screenshotAB = 0; // PROFILE_SCREENSHOT_AB=1: pause, save <path>_skip.bmp and <path>_noskip.bmp (2: same
+                            // two frames without changing the setting, as a control; 3: <path>_on/_off.bmp with
+                            // the hidden far terrain cull + early terrain test; 4: same with the coarse depth pre-pass)
+    void setProfileFeature(int feature, bool on); // feature: as PROFILE_SCREENSHOT_AB (1, 3, 4)
+    int m_abStage = 0;
+    double m_abElapsed = 0.0; // profile time when the A/B pictures started
+    struct ProfileCam {
+        glm::vec3 position{0.0f};
+        float yawDeg = 0.0f, pitchDeg = 0.0f;
+        bool aboveGround = false;
+    };
+    std::optional<ProfileCam> m_profileCam;
+    std::optional<ProfileCam> m_profileCam2; // PROFILE_CAM2 / PROFILE_CAM2_T: teleport after that many seconds
+    double m_profileCam2Time = 30.0;
+    bool m_profileCam2Logged = false;
+    std::optional<glm::vec4> m_profileBlast; // PROFILE_BLAST="x,z,radius,strength" / PROFILE_BLAST_T
+    double m_profileBlastTime = 20.0;
+    double m_profileSkipToggle = 0.0;        // PROFILE_SKIP_TOGGLE=seconds: alternate empty-space skipping on/off
+    double m_profileTerrainCullToggle = 0.0; // PROFILE_TERRAIN_CULL_TOGGLE=seconds: same for the far terrain cull + early test
+    double m_profileCoarseToggle = 0.0;      // PROFILE_COARSE_TOGGLE=seconds: same for the coarse depth pre-pass
+    std::optional<glm::vec2> m_profileWalk;  // PROFILE_WALK="vx,vz": the profile camera moves at this speed (m/s)
+    bool m_profileLog = false;
+    float m_cpuTerrainMs = 0.0f, m_cpuPhysicsMs = 0.0f, m_cpuRenderMs = 0.0f;
+    float m_physicsThisFrameMs = 0.0f;
+    int m_physicsStepsThisFrame = 0, m_physicsSteps = 0;
+    std::vector<double> m_profileSums; // per-second sums of the timings in profileFrame()
+    int m_profileFrames = 0;
+    double m_profileWindowStart = 0.0;
+    double m_profileStart = 0.0;
 };

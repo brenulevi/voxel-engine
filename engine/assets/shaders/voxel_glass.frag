@@ -118,7 +118,8 @@ void main() {
     vec3 v = normalize(uCameraPos - hitWorld);
     vec3 albedo = texelFetch(uPalette, ivec2(int(pal), 0), 0).rgb;
     float roughness = max(texelFetch(uMaterials, ivec2(int(pal), 0), 0).r, 0.04);
-    float shininess = min(2.0 / (roughness * roughness * roughness * roughness) - 2.0, 2048.0);
+    // At least 1: roughness 1 gave 0, and pow(0, 0) is NaN on some GPUs (black pixels on NVIDIA).
+    float shininess = clamp(2.0 / (roughness * roughness * roughness * roughness) - 2.0, 1.0, 2048.0);
 
     // Fresnel: glass reflects ~4% head-on and nearly everything at grazing angles.
     // (0.08 head-on instead of the physical 0.04, so windows read as glass at a glance.)

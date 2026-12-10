@@ -27,7 +27,7 @@ glm::mat4 Camera::projection(float aspect) const {
 }
 
 bool FlyCameraController::update(Camera& cam, const Input& input, float dt) {
-    const bool looking = input.mouseDown(GLFW_MOUSE_BUTTON_RIGHT);
+    const bool looking = !holdToLook || input.mouseDown(GLFW_MOUSE_BUTTON_RIGHT);
     if (!looking) return false;
 
     glm::vec2 d = input.mouseDelta();

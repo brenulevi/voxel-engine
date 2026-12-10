@@ -40,6 +40,9 @@ protected:
 
     double time() const { return m_time; }
     double frameTime() const { return m_frameTime; }
+    // CPU time of the last frame's ImGui (build + draw submission) and of SwapBuffers, in ms.
+    float imguiMs() const { return m_imguiMs; }
+    float swapMs() const { return m_swapMs; }
 
 private:
     ApplicationConfig m_config;
@@ -47,6 +50,8 @@ private:
     std::unique_ptr<ImGuiLayer> m_imgui;
     double m_time = 0.0;
     double m_frameTime = 0.0;
+    float m_imguiMs = 0.0f;
+    float m_swapMs = 0.0f;
 };
 
 } // namespace voxel

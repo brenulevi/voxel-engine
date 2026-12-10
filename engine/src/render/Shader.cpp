@@ -28,6 +28,11 @@ static std::optional<std::string> preprocess(const std::string& path, int depth 
     int lineNo = 0;
     while (std::getline(in, line)) {
         ++lineNo;
+        // An included file may be a whole shader with its own #version (a variant that #defines
+        // something and includes it); only the outer file's #version is kept.
+        if (depth > 0 && line.find_first_not_of(" \t") != std::string::npos &&
+            line.compare(line.find_first_not_of(" \t"), 8, "#version") == 0)
+            continue;
         auto pos = line.find("#include");
         if (pos != std::string::npos && line.find_first_not_of(" \t") == pos) {
             auto a = line.find('"', pos), b = line.find('"', a + 1);

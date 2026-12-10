@@ -89,6 +89,9 @@ glm::mat4 VoxelObject::makeLocalToWorld(glm::vec3 position, glm::quat rotation, 
 glm::mat4 VoxelObject::localToWorld() const { return makeLocalToWorld(position, rotation, m_voxelSize, m_dims); }
 
 glm::mat4 VoxelObject::interpolatedLocalToWorld(float alpha) const {
+    // At rest: the exact transform. mix/slerp between equal values still rounds differently for
+    // each alpha, which would make cached shadows (and anything hashed from this) see motion.
+    if (prevPosition == position && prevRotation == rotation) return makeLocalToWorld(position, rotation, m_voxelSize, m_dims);
     return makeLocalToWorld(glm::mix(prevPosition, position, alpha), glm::slerp(prevRotation, rotation, alpha),
                             m_voxelSize, m_dims);
 }

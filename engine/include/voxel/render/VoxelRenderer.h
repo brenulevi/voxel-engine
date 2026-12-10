@@ -1,5 +1,6 @@
 #pragma once
 #include "voxel/render/Shader.h"
+#include <array>
 #include <memory>
 #include <span>
 #include <string>
@@ -12,6 +13,7 @@ namespace voxel {
 class VoxelObject;
 class Terrain;
 class Camera;
+class GpuVolume;
 
 struct VoxelRenderSettings {
     // Sun and sky (linear HDR colors).
@@ -33,6 +35,12 @@ struct VoxelRenderSettings {
     float cascadeSplitLambda = 0.8f; // 0 = even splits, 1 = logarithmic (more detail up close)
     bool showCascades = false;
     bool selfShadows = false;     // extra exact shadow ray inside each object
+    // Static casters (static bodies, terrain) are cached per cascade and only redrawn when the
+    // cascade box, the sun or one of them changed; dynamic bodies are drawn over the cache. The box
+    // is made shadowCacheMargin bigger and only moves when the camera drifts that far.
+    bool shadowCache = true;
+    float shadowCacheMargin = 0.1f;
+    int shadowCacheMaxRedraws = 1; // cascades 1+ redrawn per frame at most (0 = no limit)
 
     // Point lights
     bool pointLights = true;
@@ -41,6 +49,7 @@ struct VoxelRenderSettings {
     bool pointShadows = true;
     int maxShadowedLights = 4;      // the most important lights get cube shadow maps
     int pointShadowSize = 512;      // per cube face
+    float pointShadowDistance = 150.0f; // lights farther than this from the camera get no shadows
     bool clusteredLights = true;    // each pixel only tests the lights of its cluster
     bool glassTint = true;          // light passing through glass takes its color
     bool seeThroughGlass = true;    // glass is drawn transparent over the scene
@@ -57,6 +66,31 @@ struct VoxelRenderSettings {
     bool drawSky = true;
     bool drawGround = true;
     bool showNormals = false;
+
+    // Profiling. gpuTimers times each pass on the GPU (results show up in VoxelRenderStats one or
+    // two frames late, so reading them never stalls). farTerrainShadows = false is a test switch:
+    // far terrain tiles then cast no sun shadows at all.
+    bool gpuTimers = false;
+    bool farTerrainShadows = true;
+    // Early depth testing for the raymarched boxes: front faces + conservative depth, front to back.
+    bool earlyZ = true;
+    // Empty-space skipping in the raymarch (coarse occupancy bricks). Off = plain per-voxel DDA.
+    bool skipEmpty = true;
+    // Far terrain under the near tiles. Far tiles lying wholly over loaded, fully shown near tiles
+    // are not drawn in the main pass (cullHiddenFarTerrain), and terrain fragments whose hit would
+    // be thrown away (far tile under a near tile, near tile dithered out) skip the raymarch
+    // (terrainEarlyTest). Neither changes the image.
+    bool cullHiddenFarTerrain = true;
+    bool terrainEarlyTest = true;
+    // Diagnostic: replays the main pass counting what fragments do (VoxelRenderStats::fragCounts).
+    // Slow (a GPU readback per frame); for measurements only.
+    bool countFragments = false;
+    // Coarse depth pre-pass: the draw list is raymarched at 1/coarseDepthDiv of the resolution first
+    // (bricks only, no shading) into a conservative "nothing before this distance" per pixel, and
+    // the main pass starts its rays there. Never skips a real hit (see voxel_coarse.frag). Off by
+    // default: with empty-space skipping the steps it saves are cheap, and it cost more than it saved.
+    bool coarseDepth = false;
+    int coarseDepthDiv = 4;
 };
 
 // A point light. Lights from Light-material voxels are added automatically by the renderer.
@@ -72,8 +106,43 @@ struct VoxelRenderStats {
     int objectsDrawn = 0;
     int lights = 0;         // point lights used this frame (yours + emissive voxels)
     int shadowedLights = 0;
-    int terrainLodDrawn = 0; // far terrain mesh tiles drawn
+    int terrainLodDrawn = 0; // far terrain voxel tiles in the draw list
     size_t bytesUploaded = 0; // this frame
+
+    // Draw counts per pass (always filled).
+    int farObjectsDrawn = 0;                     // of objectsDrawn (main pass, after frustum culling)
+    int shadowCascadesRedrawn = 0;               // sun cascades whose static cache was redrawn this frame
+    int pointShadowFacesRendered = 0;            // cube faces re-rendered this frame (the rest were cached)
+    int insideObjectsDrawn = 0;                  // of objectsDrawn: boxes around the camera (no early Z)
+    int pointShadowDraws = 0;                    // objects drawn into point shadow faces (opaque pass)
+    int shadowCascadeDrawn[4] = {0, 0, 0, 0};    // objects drawn into each sun cascade (opaque pass)
+    int shadowCascadeFarDrawn[4] = {0, 0, 0, 0}; // ... of which far terrain tiles
+    size_t voxelTextureBytes = 0;                // 3D voxel textures of everything in the draw list
+    size_t farVoxelTextureBytes = 0;             // ... of which far terrain tiles
+    size_t occupancyBytes = 0;                   // empty-space skipping bricks of everything in the draw list
+    int farObjectsCulled = 0;                    // far tiles left out of the main pass (cullHiddenFarTerrain)
+    size_t coarseBytes = 0;                      // coarse depth pre-pass target
+
+    // With VoxelRenderSettings::countFragments, per terrain role (0 objects, 1 near tiles, 2 far
+    // tiles), this frame: kFragCount* below. Steps are DDA loop iterations.
+    enum { kFragShaded, kFragEarlyZ, kFragMiss, kFragLateReject, kFragEarlyReject, kFragWritten, kFragSteps,
+           kFragLateRejectSteps, kFragCoarseReject, kFragUnused, kFragSlots };
+    bool fragCountsValid = false;
+    uint32_t fragCounts[3][kFragSlots] = {};
+
+    // GPU time per pass in ms (only with VoxelRenderSettings::gpuTimers; from a frame or two ago).
+    bool gpuValid = false;
+    float gpuShadowCascadeMs[4] = {0, 0, 0, 0};
+    float gpuShadowMs = 0.0f; // all sun cascades
+    float gpuPointShadowMs = 0.0f;
+    float gpuClusterMs = 0.0f;
+    float gpuCoarseMs = 0.0f; // coarse depth pre-pass
+    float gpuMainMs = 0.0f;   // opaque voxel pass (incl. target clears)
+    float gpuSkyGroundMs = 0.0f;
+    float gpuGlassMs = 0.0f;
+    float gpuSsaoMs = 0.0f;   // SSAO + blur
+    float gpuCompositeMs = 0.0f;
+    float gpuTotalMs = 0.0f;  // whole render(), uploads included (timestamps)
 };
 
 // Draws VoxelObjects by rasterizing each object's bounding box and raymarching its
@@ -93,11 +162,19 @@ public:
     void render(std::span<const std::unique_ptr<VoxelObject>> objects, std::span<const PointLight> lights,
                 const Camera& camera, float aspect, const VoxelRenderSettings& settings, float alpha = 1.0f);
 
-    // Draw this terrain's far mesh too (nullptr = none). The terrain's voxel tiles are ordinary
+    // Draw this terrain's far voxel tiles too (nullptr = none). Its near tiles are ordinary
     // objects and come in through `objects`. The renderer doesn't own the terrain.
     void setTerrain(const Terrain* terrain) { m_terrain = terrain; }
 
     const VoxelRenderStats& stats() const { return m_stats; }
+
+    // CPU time spent building occupancy bricks since start, per role (0 objects, 1 near terrain,
+    // 2 far terrain): full builds (new volume or palette change) and partial ones (edited chunks).
+    struct OccupancyTiming {
+        double fullMs = 0.0, partialMs = 0.0;
+        int fullBuilds = 0, partialBuilds = 0, partialChunks = 0;
+    };
+    const std::array<OccupancyTiming, 3>& occupancyTiming() const { return m_occTiming; }
     static constexpr int kCascades = 4;
     static constexpr int kMaxLights = 1024;
     static constexpr int kClusterCount = 16 * 9 * 24; // must match lights.glsl
@@ -109,18 +186,40 @@ private:
     void ensureShadowMap(int size);
     void ensurePointShadows(int size);
     void updateEmissive(VoxelObject& object, bool all);
+    void updateOccupancy(VoxelObject& object, bool all);
+    void ensureNearOpaque(GpuVolume& gpu);
     void gatherLights(std::span<const std::unique_ptr<VoxelObject>> objects, std::span<const PointLight> lights,
-                      const Camera& camera, const VoxelRenderSettings& settings, float alpha);
+                      const Camera& camera, float aspect, const VoxelRenderSettings& settings, float alpha);
     void renderPointShadows(std::span<const std::unique_ptr<VoxelObject>> objects, float alpha);
     void ensureSceneTargets(int width, int height);
-    void renderShadows(std::span<const std::unique_ptr<VoxelObject>> objects, const Camera& camera, float aspect,
+    void renderShadows(std::span<VoxelObject* const> objects, const Camera& camera, float aspect,
                        const VoxelRenderSettings& settings, float alpha);
     void setLightingUniforms(Shader& s, const VoxelRenderSettings& settings, const Camera& camera);
+    void setTerrainFadeUniforms(Shader& s) const;
     void renderGlass(std::span<const std::unique_ptr<VoxelObject>> objects, const glm::mat4& viewProj,
                      const VoxelRenderSettings& settings, const Camera& camera, float alpha);
-    void syncTerrainLod();
-    void drawTerrainLod(const glm::mat4& viewProj, const VoxelRenderSettings& settings, const Camera& camera);
+    void updateTileMask(const Camera& camera);
+    bool farTileHidden(const VoxelObject& o, const glm::mat4& model) const;
     void buildLightClusters(const Camera& camera, float aspect, const VoxelRenderSettings& settings);
+
+    // GPU timers: kQuerySlots frames of queries in flight; a slot is read when it comes round again.
+    enum GpuTimer {
+        kTimerCascade0, kTimerCascade1, kTimerCascade2, kTimerCascade3, kTimerPointShadows, kTimerClusters,
+        kTimerCoarse, kTimerMain, kTimerSkyGround, kTimerGlass, kTimerSsao, kTimerComposite,
+        kTimerCount
+    };
+    static constexpr int kQuerySlots = 3;
+    static constexpr int kQueriesPerSlot = kTimerCount + 2; // + begin/end timestamps
+    void beginTimer(int timer);
+    void endTimer();
+    void collectTimers();
+    bool m_timersOn = false;
+    int m_querySlot = 0;
+    unsigned m_queries[kQuerySlots][kQueriesPerSlot] = {};
+    bool m_queryUsed[kQuerySlots][kQueriesPerSlot] = {};
+    float m_gpuMs[kTimerCount] = {};
+    float m_gpuTotalMs = 0.0f;
+    bool m_gpuValid = false;
 
     Shader m_shader;
     Shader m_shadowShader;
@@ -132,11 +231,29 @@ private:
     Shader m_compositeShader;
     Shader m_clusterShader; // compute
     Shader m_glassShader;
-    Shader m_terrainShader;
+    Shader m_frontShader; // main pass for boxes the camera is outside of (front faces, early Z)
+    Shader m_shadowFrontShader; // sun shadow pass with conservative depth (early Z)
+    Shader m_countShader;       // diagnostic replay of the main pass (countFragments)
+    Shader m_coarseShader;      // coarse depth pre-pass
+    unsigned m_coarseFbo = 0, m_coarseTex = 0;
+    glm::ivec2 m_coarseSize{0};
+    unsigned m_fragCounterBuffer = 0, m_softDepth = 0;
     unsigned m_cubeVao = 0, m_cubeVbo = 0, m_cubeEbo = 0;
     unsigned m_emptyVao = 0;
     // Shadow cascades: one depth texture array, one layer per cascade.
     unsigned m_shadowFbo = 0, m_shadowDepth = 0, m_shadowTint = 0; // tint: light color after glass
+    unsigned m_shadowCacheDepth = 0, m_shadowCacheTint = 0;       // static casters only (see shadowCache)
+    struct CascadeCache {
+        bool staticValid = false;
+        glm::vec3 lc{0.0f};       // light-space center (snapped x, y)
+        float radius = 0.0f, texel = 0.0f;
+        glm::mat4 viewProj{1.0f}; // the box the cached content was drawn with
+        int age = 0;              // frames this cascade has waited for a redraw
+        glm::vec3 sunDir{0.0f};
+        uint64_t hash = 0;        // of the box and of the static casters in it
+    };
+    CascadeCache m_cascadeCache[kCascades];
+    void invalidateShadowCache() { for (auto& c : m_cascadeCache) c = {}; }
     int m_shadowSize = 0;
     glm::mat4 m_lightViewProj[kCascades]{};
     glm::vec4 m_cascadeSplits{0.0f};
@@ -156,15 +273,25 @@ private:
     glm::vec2 m_clusterTan{1.0f}, m_clusterDepth{0.1f, 100.0f};
     unsigned m_pointShadowFbo = 0, m_pointShadowDepth = 0, m_pointShadowTint = 0;
     int m_pointShadowSize = 0;
+    // Cube shadow faces are only re-rendered when what they see changed: per slot and face, a hash
+    // of the light and of every object in the face (id, voxel version, transform).
+    struct PointShadowCache {
+        bool valid = false;
+        uint64_t faceHash[6] = {};
+    };
+    PointShadowCache m_pointShadowCache[kMaxShadowedLights];
+    bool m_pointShadowGlassTint = true;
+    void invalidatePointShadows() { for (auto& c : m_pointShadowCache) c.valid = false; }
     bool m_glassTint = true;
+    bool m_skipEmpty = true;
+    bool m_nearOpaqueBits = false; // keep occupancy bit 2 up to date (coarse depth pre-pass is on)
+    bool m_pointShadowSkipEmpty = true;
 
-    // Far terrain mesh: one vertex buffer per LOD tile, one shared index buffer.
-    struct LodGpu { unsigned vao = 0, vbo = 0; uint64_t id = 0; glm::vec3 center{0.0f}; float radius = 0.0f; };
+    // Terrain: far tiles are drawn with the scene; the mask marks loaded near tiles.
     const Terrain* m_terrain = nullptr;
-    std::unordered_map<uint64_t, LodGpu> m_lodGpu;
-    unsigned m_lodEbo = 0;
-    int m_lodIndexCount = 0;
+    std::vector<VoxelObject*> m_drawList;
     unsigned m_tileMask = 0;
+    glm::ivec2 m_maskOrigin{0};
     static constexpr int kTileMaskSize = 64;
 
     // Scene buffers (direct, ambient, normal, depth) and AO targets.
@@ -174,6 +301,7 @@ private:
     int m_width = 0, m_height = 0;
     glm::vec3 m_ssaoKernel[16]{};
     VoxelRenderStats m_stats;
+    std::array<OccupancyTiming, 3> m_occTiming{};
 };
 
 } // namespace voxel

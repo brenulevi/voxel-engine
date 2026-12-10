@@ -6,9 +6,11 @@
 #include <GLFW/glfw3.h>
 #include <glm/gtc/matrix_transform.hpp>
 #include <imgui.h>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <limits>
 
@@ -125,6 +127,7 @@ void SandboxApp::onInit() {
     // Terrain map, flat around the origin so the test scene stands on level ground.
     m_noiseParams.flatRadius = 25.0f;
     std::snprintf(m_mapPath, sizeof(m_mapPath), "%s", assetPath("maps/test.terrain").c_str());
+    readProfileEnv();
     buildScene(); // on the flat test ground until the map is ready
     newMap();
 }
@@ -360,8 +363,8 @@ void SandboxApp::terrainEditorUI() {
     if (m_terrain) {
         const auto& ts = m_terrain->stats();
         ImGui::Text("Voxel tiles: %d (+%d generating)   Damaged: %d", ts.loadedTiles, ts.generatingTiles, ts.editedTiles);
-        ImGui::Text("Far tiles: %d (+%d generating, %d drawn)   Map memory: %.0f MB", ts.lodTiles, ts.lodGenerating,
-                    m_voxelRenderer->stats().terrainLodDrawn,
+        ImGui::Text("Far voxel tiles: %d (+%d generating)   Objects drawn: %d   Map memory: %.0f MB", ts.lodTiles,
+                    ts.lodGenerating, m_voxelRenderer->stats().objectsDrawn,
                     double(voxel::TerrainMap::memoryFor(m_map->size(), m_map->cellSize())) / 1048576.0);
         ImGui::Text("Last tile added in %.2f ms", ts.lastAddMs);
     }
@@ -426,7 +429,10 @@ void SandboxApp::terrainEditorUI() {
     if (ImGui::CollapsingHeader("Streaming")) {
         ImGui::SliderFloat("Voxel radius (m)", &m_terrainSettings.nearRadius, 10.0f, 120.0f, "%.0f");
         ImGui::SliderFloat("Far radius (m)", &m_terrainSettings.farRadius, 500.0f, 20000.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
-        ImGui::SliderFloat("Far detail", &m_terrainSettings.lodDetail, 1.0f, 6.0f, "%.1f");
+        ImGui::SliderFloat("Far voxel max size (px)", &m_terrainSettings.lodPixels, 0.5f, 8.0f, "%.1f");
+        int colIdx = m_terrainSettings.farTileColumns <= 32 ? 0 : m_terrainSettings.farTileColumns <= 64 ? 1 : m_terrainSettings.farTileColumns <= 128 ? 2 : 3;
+        if (ImGui::Combo("Far tile columns", &colIdx, "32\0" "64\0" "128\0" "256\0")) m_terrainSettings.farTileColumns = 32 << colIdx;
+        ImGui::Checkbox("Smooth shading (not cubic)", &m_terrainSettings.smoothShading);
         if (ImGui::Button("Apply")) {
             createTerrain();
             buildScene();
@@ -435,15 +441,270 @@ void SandboxApp::terrainEditorUI() {
 }
 
 void SandboxApp::onFixedUpdate(double dt) {
-    if (!m_paused) m_scene->fixedUpdate(static_cast<float>(dt));
+    if (m_paused) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    m_scene->fixedUpdate(static_cast<float>(dt));
+    m_physicsThisFrameMs += std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    ++m_physicsStepsThisFrame;
+}
+
+// --- Profiling ----------------------------------------------------------------------
+
+void SandboxApp::readProfileEnv() {
+    auto env = [](const char* name) -> const char* {
+        const char* v = std::getenv(name);
+        return v && *v ? v : nullptr;
+    };
+    bool any = false;
+    if (const char* v = env("PROFILE_CAM")) {
+        ProfileCam c;
+        if (std::sscanf(v, "%f,%f,%f,%f,%f", &c.position.x, &c.position.y, &c.position.z, &c.yawDeg, &c.pitchDeg) == 5) {
+            const char* agl = env("PROFILE_CAM_AGL");
+            c.aboveGround = agl && std::atoi(agl) != 0;
+            m_profileCam = c;
+            any = true;
+        } else {
+            voxel::log::warn("PROFILE_CAM: expected \"x,y,z,yawDeg,pitchDeg\", got \"", v, "\"");
+        }
+    }
+    if (const char* v = env("PROFILE_LOG")) { m_profileLog = std::atoi(v) != 0; any = true; }
+    if (const char* v = env("PROFILE_CAM2")) {
+        ProfileCam c;
+        if (std::sscanf(v, "%f,%f,%f,%f,%f", &c.position.x, &c.position.y, &c.position.z, &c.yawDeg, &c.pitchDeg) == 5) {
+            c.aboveGround = m_profileCam && m_profileCam->aboveGround;
+            m_profileCam2 = c;
+            if (const char* t = env("PROFILE_CAM2_T")) m_profileCam2Time = std::atof(t);
+        }
+    }
+    if (const char* v = env("PROFILE_WALK")) {
+        glm::vec2 w;
+        if (std::sscanf(v, "%f,%f", &w.x, &w.y) == 2) m_profileWalk = w;
+    }
+    if (const char* v = env("PROFILE_BLAST")) {
+        glm::vec4 b;
+        if (std::sscanf(v, "%f,%f,%f,%f", &b.x, &b.y, &b.z, &b.w) == 4) {
+            m_profileBlast = b;
+            if (const char* t = env("PROFILE_BLAST_T")) m_profileBlastTime = std::atof(t);
+        }
+    }
+    if (const char* v = env("PROFILE_SHADOWS")) { m_renderSettings.shadows = std::atoi(v) != 0; any = true; }
+    if (const char* v = env("PROFILE_SSAO")) { m_renderSettings.ssao = std::atoi(v) != 0; any = true; }
+    if (const char* v = env("PROFILE_FAR_SHADOWS")) { m_renderSettings.farTerrainShadows = std::atoi(v) != 0; any = true; }
+    if (const char* v = env("PROFILE_LOD_PIXELS")) { m_terrainSettings.lodPixels = float(std::atof(v)); any = true; }
+    if (const char* v = env("PROFILE_FAR_COLUMNS")) { m_terrainSettings.farTileColumns = std::atoi(v); any = true; }
+    if (const char* v = env("PROFILE_VSYNC")) { window().setVSync(std::atoi(v) != 0); any = true; }
+    if (const char* v = env("PROFILE_EARLYZ")) { m_renderSettings.earlyZ = std::atoi(v) != 0; any = true; }
+    if (const char* v = env("PROFILE_SELF_SHADOWS")) { m_renderSettings.selfShadows = std::atoi(v) != 0; any = true; }
+    if (const char* v = env("PROFILE_SHOW_NORMALS")) { m_renderSettings.showNormals = std::atoi(v) != 0; any = true; }
+    if (const char* v = env("PROFILE_SKIP")) { m_renderSettings.skipEmpty = std::atoi(v) != 0; any = true; }
+    if (const char* v = env("PROFILE_SKIP_TOGGLE")) { m_profileSkipToggle = std::atof(v); any = true; }
+    if (const char* v = env("PROFILE_SHADOW_CACHE")) { m_renderSettings.shadowCache = std::atoi(v) != 0; any = true; }
+    if (const char* v = env("PROFILE_TERRAIN_CULL")) { m_renderSettings.cullHiddenFarTerrain = std::atoi(v) != 0; any = true; }
+    if (const char* v = env("PROFILE_TERRAIN_EARLY")) { m_renderSettings.terrainEarlyTest = std::atoi(v) != 0; any = true; }
+    if (const char* v = env("PROFILE_TERRAIN_CULL_TOGGLE")) { m_profileTerrainCullToggle = std::atof(v); any = true; }
+    if (const char* v = env("PROFILE_COARSE")) { m_renderSettings.coarseDepth = std::atoi(v) != 0; any = true; }
+    if (const char* v = env("PROFILE_COARSE_DIV")) { m_renderSettings.coarseDepthDiv = std::atoi(v); any = true; }
+    if (const char* v = env("PROFILE_COARSE_TOGGLE")) { m_profileCoarseToggle = std::atof(v); any = true; }
+    if (const char* v = env("PROFILE_COUNT")) { m_renderSettings.countFragments = std::atoi(v) != 0; any = true; }
+    if (const char* v = env("PROFILE_SCREENSHOT")) m_screenshotPath = v;
+    if (const char* v = env("PROFILE_SCREENSHOT_T")) m_screenshotTime = std::atof(v);
+    if (const char* v = env("PROFILE_SCREENSHOT_AB")) m_screenshotAB = std::atoi(v);
+    if (any) {
+        m_renderSettings.gpuTimers = true;
+        voxel::log::info("Profiling: shadows ", m_renderSettings.shadows, ", ssao ", m_renderSettings.ssao,
+                         ", far terrain shadows ", m_renderSettings.farTerrainShadows, ", earlyZ ", m_renderSettings.earlyZ, ", skipEmpty ", m_renderSettings.skipEmpty, ", lodPixels ",
+                         m_terrainSettings.lodPixels, ", farTileColumns ", m_terrainSettings.farTileColumns, ", vsync ",
+                         window().vsync());
+    }
+}
+
+void SandboxApp::applyProfileCamera() {
+    double elapsed = m_profileStart > 0.0 ? glfwGetTime() - m_profileStart : 0.0;
+    // While PROFILE_SCREENSHOT_AB takes its two pictures, time stands still for the profile camera
+    // too (PROFILE_WALK), so both show the same view.
+    if (m_abStage != 0) elapsed = m_abElapsed;
+    else m_abElapsed = elapsed;
+    // Timed blast (PROFILE_BLAST="x,z,radius,strength", PROFILE_BLAST_T): on the ground at x, z.
+    if (m_profileBlast && m_map && elapsed >= m_profileBlastTime) {
+        const glm::vec4 b = *m_profileBlast;
+        const glm::vec3 at(b.x, m_map->height(b.x, b.y), b.y);
+        const int removed = m_scene->explode(at, b.z, b.w);
+        voxel::log::info("PROFILE blast at t=", elapsed, " (", at.x, ", ", at.y, ", ", at.z, ") radius ", b.z,
+                         ": ", removed, " voxels");
+        m_profileBlast.reset();
+    }
+    // Second camera after PROFILE_CAM2_T seconds (a teleport).
+    const ProfileCam* cam = m_profileCam ? &*m_profileCam : nullptr;
+    if (m_profileCam2 && elapsed >= m_profileCam2Time) {
+        if (!m_profileCam2Logged) voxel::log::info("PROFILE teleport at t=", elapsed);
+        m_profileCam2Logged = true;
+        cam = &*m_profileCam2;
+    }
+    // A/B in one run (PROFILE_SKIP_TOGGLE=seconds): empty-space skipping on, off, on, ...
+    if (m_profileSkipToggle > 0.0 && m_abStage == 0) m_renderSettings.skipEmpty = int(elapsed / m_profileSkipToggle) % 2 == 0;
+    if (m_profileTerrainCullToggle > 0.0 && m_abStage == 0) setProfileFeature(3, int(elapsed / m_profileTerrainCullToggle) % 2 == 0);
+    if (m_profileCoarseToggle > 0.0 && m_abStage == 0) setProfileFeature(4, int(elapsed / m_profileCoarseToggle) % 2 == 0);
+    if (!cam) return;
+    glm::vec3 p = cam->position;
+    if (m_profileWalk) p += glm::vec3(m_profileWalk->x, 0.0f, m_profileWalk->y) * float(elapsed); // PROFILE_WALK
+    if (cam->aboveGround && m_map) p.y += m_map->height(p.x, p.z);
+    m_camera.position = p;
+    m_camera.yaw = glm::radians(cam->yawDeg);
+    m_camera.pitch = glm::radians(cam->pitchDeg);
+}
+
+void SandboxApp::setProfileFeature(int feature, bool on) {
+    if (feature == 1) m_renderSettings.skipEmpty = on;
+    if (feature == 3) m_renderSettings.cullHiddenFarTerrain = m_renderSettings.terrainEarlyTest = on;
+    if (feature == 4) m_renderSettings.coarseDepth = on;
+}
+
+void SandboxApp::profileFrame(double dt) {
+    const auto& s = m_voxelRenderer->stats();
+    const float values[] = {
+        float(dt * 1000.0), m_cpuTerrainMs, m_cpuPhysicsMs, m_cpuRenderMs, imguiMs(), swapMs(),
+        s.gpuTotalMs, s.gpuShadowMs, s.gpuShadowCascadeMs[0], s.gpuShadowCascadeMs[1], s.gpuShadowCascadeMs[2],
+        s.gpuShadowCascadeMs[3], s.gpuPointShadowMs, s.gpuClusterMs, s.gpuMainMs, s.gpuSkyGroundMs, s.gpuGlassMs,
+        s.gpuSsaoMs, s.gpuCompositeMs, float(s.pointShadowFacesRendered), float(s.pointShadowDraws),
+        float(s.shadowCascadesRedrawn), s.gpuCoarseMs};
+    constexpr size_t kCount = sizeof(values) / sizeof(values[0]);
+    if (m_profileSums.size() != kCount) m_profileSums.assign(kCount, 0.0);
+    const double now = glfwGetTime();
+    if (m_profileFrames == 0 && m_profileWindowStart == 0.0) m_profileWindowStart = m_profileStart = now;
+    for (size_t i = 0; i < kCount; ++i) m_profileSums[i] += values[i];
+    ++m_profileFrames;
+    if (now - m_profileWindowStart < 1.0) return;
+
+    if (m_profileLog) {
+        std::vector<double> a(kCount);
+        for (size_t i = 0; i < kCount; ++i) a[i] = m_profileSums[i] / m_profileFrames;
+        const double fps = m_profileFrames / (now - m_profileWindowStart);
+        // Far tiles: how tall they are, and the longest DDA loop the voxel shader allows for one.
+        int farCount = 0, maxSteps = 0, maxH = 0;
+        double sumH = 0.0;
+        if (m_terrain)
+            for (const voxel::VoxelObject* o : m_terrain->lodObjects()) {
+                const glm::ivec3 d = o->dims();
+                ++farCount;
+                sumH += d.y;
+                maxH = std::max(maxH, d.y);
+                maxSteps = std::max(maxSteps, d.x + d.y + d.z + 2);
+            }
+        const voxel::Terrain::Stats ts = m_terrain ? m_terrain->stats() : voxel::Terrain::Stats{};
+        // Objects whose transform changed this step (they invalidate cached point shadows).
+        int moving = 0;
+        std::string movingNames;
+        for (const auto& o : m_scene->objects())
+            if (o->position != o->prevPosition || o->rotation != o->prevRotation) {
+                if (++moving <= 4) movingNames += " " + o->name;
+            }
+        const glm::ivec2 fb = window().framebufferSize();
+        const auto& occ = m_voxelRenderer->occupancyTiming();
+        double editMs = 0.0;
+        int editChunks = 0;
+        for (const auto& o : occ) { editMs += o.partialMs; editChunks += o.partialChunks; }
+        char line[2560];
+        std::snprintf(line, sizeof(line),
+                      "PROFILE t=%.0f fps=%.1f frame=%.2f | cpu terrain=%.2f physics=%.2f(%d steps) render=%.2f imgui=%.2f swap=%.2f"
+                      " | gpu total=%.2f shadow=%.2f [%.2f %.2f %.2f %.2f] ptShadow=%.2f clusters=%.2f main=%.2f skyGround=%.2f"
+                      " glass=%.2f ssao=%.2f composite=%.2f coarse=%.2fms%s"
+                      " | drawn main=%d (far %d, inside %d) cascades=[%d %d %d %d] (far [%d %d %d %d]) lights=%d shadowed=%d ptFaces/frame=%.2f ptDraws/frame=%.1f sunCacheRedraws/frame=%.2f"
+                      " | terrain near=%d (+%d) far=%d (+%d) farH avg=%.0f max=%d maxSteps=%d vox3D=%.0fMB (far %.0fMB) occ=%.2fMB"
+                      " | occBuild near %.3fms/tile (%d) far %.3fms/tile (%d) obj %.3fms (%d) edits %.3fms/chunk (%d chunks)"
+                      " | %dx%d vsync=%d skip=%d tcull=%d tearly=%d farCulled=%d cdepth=%d (1/%d, %.2fMB) moving=%d%s",
+                      now - m_profileStart, fps, a[0], a[1], a[2], m_physicsSteps, a[3], a[4], a[5], a[6], a[7], a[8], a[9],
+                      a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[22], s.gpuValid ? "" : " (gpu n/a)",
+                      s.objectsDrawn, s.farObjectsDrawn, s.insideObjectsDrawn, s.shadowCascadeDrawn[0], s.shadowCascadeDrawn[1],
+                      s.shadowCascadeDrawn[2], s.shadowCascadeDrawn[3], s.shadowCascadeFarDrawn[0],
+                      s.shadowCascadeFarDrawn[1], s.shadowCascadeFarDrawn[2], s.shadowCascadeFarDrawn[3], s.lights,
+                      s.shadowedLights, a[19], a[20], a[21], ts.loadedTiles,
+                      ts.generatingTiles, ts.lodTiles, ts.lodGenerating, farCount ? sumH / farCount : 0.0, maxH, maxSteps,
+                      double(s.voxelTextureBytes) / 1048576.0, double(s.farVoxelTextureBytes) / 1048576.0,
+                      double(s.occupancyBytes) / 1048576.0, occ[1].fullBuilds ? occ[1].fullMs / occ[1].fullBuilds : 0.0,
+                      occ[1].fullBuilds, occ[2].fullBuilds ? occ[2].fullMs / occ[2].fullBuilds : 0.0, occ[2].fullBuilds,
+                      occ[0].fullBuilds ? occ[0].fullMs / occ[0].fullBuilds : 0.0, occ[0].fullBuilds, editChunks ? editMs / editChunks : 0.0,
+                      editChunks, fb.x, fb.y,
+                      window().vsync() ? 1 : 0, m_renderSettings.skipEmpty ? 1 : 0, m_renderSettings.cullHiddenFarTerrain ? 1 : 0,
+                      m_renderSettings.terrainEarlyTest ? 1 : 0, s.farObjectsCulled, m_renderSettings.coarseDepth ? 1 : 0,
+                      m_renderSettings.coarseDepthDiv, double(s.coarseBytes) / 1048576.0, moving, movingNames.c_str());
+        voxel::log::info(line);
+        if (s.fragCountsValid) {
+            // Per pixel of the screen: fragments that ran the shader, rejected by early Z, missed,
+            // rejected after / before the march, written; DDA steps in total and wasted on late rejects.
+            const double px = double(fb.x) * fb.y;
+            std::string c = "PROFILE counts (per pixel)";
+            const char* roles[3] = {"objects", "near", "far"};
+            for (int r = 0; r < 3; ++r) {
+                const uint32_t* f = s.fragCounts[r];
+                using S = voxel::VoxelRenderStats;
+                char buf[320];
+                std::snprintf(buf, sizeof(buf), " | %s frags=%.3f earlyZ=%.3f miss=%.3f coarseRej=%.3f lateRej=%.3f earlyRej=%.3f written=%.3f steps=%.2f lateRejSteps=%.2f",
+                              roles[r], f[S::kFragShaded] / px, f[S::kFragEarlyZ] / px, f[S::kFragMiss] / px, f[S::kFragCoarseReject] / px,
+                              f[S::kFragLateReject] / px, f[S::kFragEarlyReject] / px, f[S::kFragWritten] / px,
+                              f[S::kFragSteps] / px, f[S::kFragLateRejectSteps] / px);
+                c += buf;
+            }
+            voxel::log::info(c);
+        }
+    }
+    std::fill(m_profileSums.begin(), m_profileSums.end(), 0.0);
+    m_profileFrames = 0;
+    m_profileWindowStart = now;
+}
+
+void SandboxApp::profilerUI() {
+    if (!ImGui::CollapsingHeader("Profiler", ImGuiTreeNodeFlags_DefaultOpen)) return;
+    const auto& s = m_voxelRenderer->stats();
+    ImGui::Text("CPU ms: terrain %.2f  physics %.2f (%d steps)  render %.2f  imgui %.2f  swap %.2f", m_cpuTerrainMs,
+                m_cpuPhysicsMs, m_physicsSteps, m_cpuRenderMs, imguiMs(), swapMs());
+    ImGui::Checkbox("GPU timers", &m_renderSettings.gpuTimers);
+    ImGui::SameLine();
+    ImGui::Checkbox("Far terrain casts shadows", &m_renderSettings.farTerrainShadows);
+    ImGui::SameLine();
+    ImGui::Checkbox("Early Z", &m_renderSettings.earlyZ);
+    ImGui::SameLine();
+    ImGui::Checkbox("Cache sun shadows", &m_renderSettings.shadowCache);
+    ImGui::SameLine();
+    ImGui::Checkbox("Skip empty space", &m_renderSettings.skipEmpty);
+    ImGui::Checkbox("Cull far terrain under near", &m_renderSettings.cullHiddenFarTerrain);
+    ImGui::SameLine();
+    ImGui::Checkbox("Early terrain test", &m_renderSettings.terrainEarlyTest);
+    ImGui::SameLine();
+    ImGui::Checkbox("Count fragments (slow)", &m_renderSettings.countFragments);
+    ImGui::Checkbox("Coarse depth pre-pass", &m_renderSettings.coarseDepth);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(80.0f);
+    ImGui::SliderInt("Coarse 1/n", &m_renderSettings.coarseDepthDiv, 2, 8);
+    if (m_renderSettings.gpuTimers && s.gpuValid) {
+        ImGui::Text("GPU ms: total %.2f", s.gpuTotalMs);
+        ImGui::Text("  sun shadows %.2f  [%.2f %.2f %.2f %.2f]   point shadows %.2f", s.gpuShadowMs,
+                    s.gpuShadowCascadeMs[0], s.gpuShadowCascadeMs[1], s.gpuShadowCascadeMs[2], s.gpuShadowCascadeMs[3],
+                    s.gpuPointShadowMs);
+        ImGui::Text("  coarse depth %.2f  main %.2f  sky/ground %.2f  glass %.2f  SSAO %.2f  clusters %.2f  composite %.2f", s.gpuCoarseMs, s.gpuMainMs,
+                    s.gpuSkyGroundMs, s.gpuGlassMs, s.gpuSsaoMs, s.gpuClusterMs, s.gpuCompositeMs);
+    }
+    ImGui::Text("Drawn: main %d (far %d, %d far culled)   cascades %d %d %d %d (far %d %d %d %d)", s.objectsDrawn, s.farObjectsDrawn, s.farObjectsCulled,
+                s.shadowCascadeDrawn[0], s.shadowCascadeDrawn[1], s.shadowCascadeDrawn[2], s.shadowCascadeDrawn[3],
+                s.shadowCascadeFarDrawn[0], s.shadowCascadeFarDrawn[1], s.shadowCascadeFarDrawn[2],
+                s.shadowCascadeFarDrawn[3]);
+    ImGui::Text("Voxel textures: %.0f MB (far tiles %.0f MB)", double(s.voxelTextureBytes) / 1048576.0,
+                double(s.farVoxelTextureBytes) / 1048576.0);
 }
 
 void SandboxApp::onUpdate(double dt) {
     auto& in = input();
+    m_cpuPhysicsMs = m_physicsThisFrameMs; // this frame's fixed steps ran just before onUpdate
+    m_physicsSteps = m_physicsStepsThisFrame;
+    m_physicsThisFrameMs = 0.0f;
+    m_physicsStepsThisFrame = 0;
 
+    // Mouse look is always on; Tab frees the cursor for the panels (then hold RMB to look).
+    if (!voxel::ImGuiLayer::wantsKeyboard() && in.keyPressed(GLFW_KEY_TAB)) m_freeCursor = !m_freeCursor;
+    m_cameraController.holdToLook = m_freeCursor;
     const bool uiHasMouse = voxel::ImGuiLayer::wantsMouse() && !window().cursorCaptured();
     bool looking = !uiHasMouse && m_cameraController.update(m_camera, in, static_cast<float>(dt));
     window().setCursorCaptured(looking);
+    applyProfileCamera();
 
     if (m_terrain && m_brushMode != 0) updateBrush(static_cast<float>(dt));
     else if (!uiHasMouse && in.mousePressed(GLFW_MOUSE_BUTTON_LEFT)) explodeAtCursor();
@@ -459,7 +720,7 @@ void SandboxApp::onUpdate(double dt) {
         if (in.keyPressed(GLFW_KEY_ESCAPE)) quit();
         if (in.keyPressed(GLFW_KEY_F1)) m_showDebug = !m_showDebug;
         if (in.keyPressed(GLFW_KEY_F5)) reloadShaders();
-        if (in.keyPressed(GLFW_KEY_R) && !looking) buildScene();
+        if (in.keyPressed(GLFW_KEY_R)) buildScene();
         if (in.keyPressed(GLFW_KEY_F)) throwCrate();
         if (in.keyPressed(GLFW_KEY_P)) m_paused = !m_paused;
         if (in.keyPressed(GLFW_KEY_N)) setNight(!m_night);
@@ -467,16 +728,64 @@ void SandboxApp::onUpdate(double dt) {
     }
 
     pollMapJob();
-    if (m_terrain) m_terrain->update(*m_scene, m_camera.position);
+    applyProfileCamera(); // again: the map may have just arrived
+    const auto t0 = std::chrono::steady_clock::now();
+    if (m_terrain) {
+        m_terrain->setView(m_camera.fovY, window().framebufferSize().y);
+        m_terrain->update(*m_scene, m_camera.position);
+    }
+    m_cpuTerrainMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
     float fps = dt > 0.0 ? static_cast<float>(1.0 / dt) : 0.0f;
     m_fpsSmoothed = m_fpsSmoothed == 0.0f ? fps : m_fpsSmoothed * 0.95f + fps * 0.05f;
+    profileFrame(dt);
 }
 
 void SandboxApp::onRender(double alpha) {
     // The renderer clears and draws sky, ground, shadows and voxel objects.
+    const auto t0 = std::chrono::steady_clock::now();
+    if (m_abStage > 0 && m_screenshotAB != 2) setProfileFeature(m_screenshotAB, m_abStage <= 3); // PROFILE_SCREENSHOT_AB
     m_voxelRenderer->render(m_scene->objects(), m_lights, m_camera, window().aspectRatio(), m_renderSettings,
                             m_paused ? 1.0f : static_cast<float>(alpha));
+    m_cpuRenderMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (!m_screenshotPath.empty() && m_profileStart > 0.0 && glfwGetTime() - m_profileStart >= m_screenshotTime) {
+        if (!m_screenshotAB) {
+            saveScreenshot(m_screenshotPath); // before ImGui, so the panel isn't in it
+            m_screenshotPath.clear();
+        } else {
+            // The same frame twice with physics paused: empty-space skipping on (stage 3), then off (stage 6).
+            m_paused = true;
+            const std::string base = m_screenshotPath.substr(0, m_screenshotPath.rfind('.'));
+            const bool onOff = m_screenshotAB >= 3;
+            if (m_abStage == 3) saveScreenshot(base + (onOff ? "_on.bmp" : "_skip.bmp"));
+            if (m_abStage == 6) {
+                saveScreenshot(base + (onOff ? "_off.bmp" : "_noskip.bmp"));
+                m_screenshotPath.clear();
+                m_abStage = -1;
+            }
+            ++m_abStage;
+        }
+    }
+}
+
+// 24-bit BMP of the current framebuffer (bottom-up rows, like glReadPixels).
+void SandboxApp::saveScreenshot(const std::string& path) {
+    const glm::ivec2 fb = window().framebufferSize();
+    const int stride = (fb.x * 3 + 3) & ~3;
+    std::vector<uint8_t> pixels(size_t(stride) * fb.y);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(0, 0, fb.x, fb.y, GL_BGR, GL_UNSIGNED_BYTE, pixels.data());
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) { voxel::log::error("Cannot write ", path); return; }
+    auto u32 = [&](uint32_t v) { std::fwrite(&v, 4, 1, f); };
+    auto u16 = [&](uint16_t v) { std::fwrite(&v, 2, 1, f); };
+    const uint32_t dataSize = uint32_t(pixels.size());
+    std::fwrite("BM", 1, 2, f);
+    u32(54 + dataSize); u32(0); u32(54);
+    u32(40); u32(uint32_t(fb.x)); u32(uint32_t(fb.y)); u16(1); u16(24); u32(0); u32(dataSize); u32(2835); u32(2835); u32(0); u32(0);
+    std::fwrite(pixels.data(), 1, pixels.size(), f);
+    std::fclose(f);
+    voxel::log::info("Screenshot saved to ", path);
 }
 
 void SandboxApp::onImGui() {
@@ -515,6 +824,7 @@ void SandboxApp::onImGui() {
 
     bool vsync = window().vsync();
     if (ImGui::Checkbox("VSync", &vsync)) window().setVSync(vsync);
+    profilerUI();
 
     ImGui::SeparatorText("Camera");
     ImGui::Text("Pos: %.1f %.1f %.1f", m_camera.position.x, m_camera.position.y, m_camera.position.z);
@@ -654,7 +964,8 @@ void SandboxApp::onImGui() {
     }
 
     ImGui::SeparatorText("Controls");
-    ImGui::TextUnformatted("Hold RMB: look  |  WASD: move  |  Q/E: down/up\n"
+    ImGui::TextUnformatted("Mouse: look  |  WASD: move  |  Q/E: down/up\n"
+                           "Tab: free the cursor for the panels (then hold RMB to look)\n"
                            "Shift: fast  |  Scroll (while looking): speed\n"
                            "LMB: blast (crosshair while looking)  |  F: throw crate\n"
                            "P: pause physics  |  R: rebuild scene  |  Esc: quit");
