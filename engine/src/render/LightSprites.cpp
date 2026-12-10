@@ -157,6 +157,7 @@ void LightSpriteRenderer::render(Pass pass, std::span<const LightSprite> sprites
         m_upShader.bind();
         m_upShader.set("uSource", kGlowUnit);
         m_upShader.set("uRadius", st.bloomRadius);
+        m_upShader.set("uWeight", st.bloomFalloff);
         glEnable(GL_BLEND);
         glBlendFunc(GL_ONE, GL_ONE);
         for (int i = m_levels - 1; i > 0; --i) {

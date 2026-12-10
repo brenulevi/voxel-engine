@@ -119,6 +119,7 @@ voxel::VoxelObject makeCrate(int size) {
 void SandboxApp::onInit() {
     m_voxelRenderer = std::make_unique<voxel::VoxelRenderer>(engineAssetPath("shaders"));
     m_cloudRenderer = std::make_unique<voxel::CloudRenderer>(engineAssetPath("shaders"));
+    m_lightSprites = std::make_unique<voxel::LightSpriteRenderer>(engineAssetPath("shaders"));
     m_scene = std::make_unique<voxel::Scene>();
 
     m_camera.position = {-6.0f, 5.0f, 14.0f};
@@ -172,6 +173,7 @@ void SandboxApp::pollMapJob() {
     // An airfield near the start area: the flattest axis-aligned strip around, leveled and painted.
     m_runway = m_map->findRunwaySite({0.0f, 0.0f}, 900.0f, 24.0f, 70.0f);
     m_map->buildRunway(*m_runway);
+    m_runwayLights.build(*m_runway, [this](float x, float z) { return m_map->height(x, z); });
     voxel::log::info("Runway at (", m_runway->start.x, ", ", m_runway->start.y, "), ", m_runway->length, " m along ",
                      m_runway->alongX ? "X" : "Z", ", height ", m_runway->height);
     createTerrain();
@@ -192,6 +194,7 @@ void SandboxApp::onShutdown() {
     m_frameLog.reset();
     m_scene.reset(); // free GPU volumes and bodies while the context is alive
     m_cloudRenderer.reset();
+    m_lightSprites.reset();
     m_voxelRenderer.reset();
 }
 
@@ -255,6 +258,7 @@ void SandboxApp::spawnAirplane(glm::vec3 position, glm::quat rotation, float spe
     m_airplane = std::make_unique<voxel::Airplane>(model.spec);
     m_plane = &m_scene->add(std::move(model.object), voxel::BodyType::Dynamic, rotation * glm::vec3(0, 0, -speed));
     m_airplane->attach(*m_scene, *m_plane);
+    m_navLights = [&] { auto n = voxel::NavLights::fromObject(*m_plane); n.navigation = m_navLights.navigation; n.strobes = m_navLights.strobes; return n; }();
     m_airplane->controls.throttle = throttle;
     voxel::log::info("Airplane spawned at (", position.x, ", ", position.y, ", ", position.z, ")");
     m_chaseInit = false;
@@ -439,6 +443,7 @@ void SandboxApp::loadVoxModels() {
 void SandboxApp::reloadShaders() {
     m_voxelRenderer->reloadShaders();
     m_cloudRenderer->reloadShaders();
+    m_lightSprites->reloadShaders();
     voxel::log::info("Shaders reloaded");
 }
 
@@ -756,6 +761,7 @@ void SandboxApp::readProfileEnv() {
     if (const char* v = env("PROFILE_SCREENSHOT_AB")) m_screenshotAB = std::atoi(v);
     if (const char* v = env("PLANE_AUTO")) m_autopilot = std::atoi(v) != 0; // test pilot flies the airplane
     if (const char* v = env("PLANE_FLY_CAM")) m_flyCamera = std::atoi(v) != 0;
+    if (const char* v = env("PROFILE_NIGHT")) setNight(std::atoi(v) != 0);
     if (any) {
         m_renderSettings.gpuTimers = true;
         voxel::log::info("Profiling: shadows ", m_renderSettings.shadows, ", ssao ", m_renderSettings.ssao,
@@ -1089,11 +1095,24 @@ void SandboxApp::onRender(double alpha) {
         else updateChaseCamera(a);
     }
     m_cloudRenderer->prepare(m_renderSettings, m_cloudSettings); // cloud shadows, before the scene is lit
-    m_voxelRenderer->render(m_scene->objects(), m_lights, m_camera, window().aspectRatio(), m_renderSettings,
-                            m_paused ? 1.0f : static_cast<float>(alpha));
+    // This frame's lamps: sprites for every distance, point lights for what they light up close.
+    const float renderAlpha = m_paused ? 1.0f : static_cast<float>(alpha);
+    const double lightTime = glfwGetTime();
+    m_frameSprites.clear();
+    m_frameLights.assign(m_lights.begin(), m_lights.end());
+    if (m_runwayLightsOn && m_runway && m_terrain) m_runwayLights.emit(lightTime, m_frameSprites, &m_frameLights);
+    if (m_plane) m_navLights.emit(*m_plane, renderAlpha, lightTime, m_frameSprites, m_frameLights);
+
+    m_voxelRenderer->render(m_scene->objects(), m_frameLights, m_camera, window().aspectRatio(), m_renderSettings,
+                            renderAlpha);
+    // Far lights before the clouds (so clouds in front hide them), near ones after.
+    m_lightSprites->render(voxel::LightSpriteRenderer::kFar, m_frameSprites, m_camera, window().aspectRatio(),
+                           m_renderSettings, m_lightSpriteSettings, m_voxelRenderer->depthTexture(), window().framebufferSize());
     m_cloudRenderer->setGpuTimer(m_renderSettings.gpuTimers);
     m_cloudRenderer->render(m_camera, window().aspectRatio(), m_renderSettings, m_cloudSettings,
                             m_voxelRenderer->depthTexture(), window().framebufferSize());
+    m_lightSprites->render(voxel::LightSpriteRenderer::kNear, m_frameSprites, m_camera, window().aspectRatio(),
+                           m_renderSettings, m_lightSpriteSettings, m_voxelRenderer->depthTexture(), window().framebufferSize());
     m_cpuRenderMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
     m_frameRow.renderMs = m_cpuRenderMs;
     m_frameRow.render = m_voxelRenderer->stats();
@@ -1249,6 +1268,7 @@ void SandboxApp::onImGui() {
     ImGui::ColorEdit3("Sky color", &m_renderSettings.skyColor.x, ImGuiColorEditFlags_Float);
 
     cloudsUi();
+    lightsUi();
 
     ImGui::SeparatorText("Point lights");
     bool night = m_night;
@@ -1364,6 +1384,28 @@ void SandboxApp::onImGui() {
     ImGui::End();
 
     if (m_showImGuiDemo) ImGui::ShowDemoWindow(&m_showImGuiDemo);
+}
+
+void SandboxApp::lightsUi() {
+    ImGui::SeparatorText("Lights from afar");
+    voxel::LightSpriteSettings& l = m_lightSpriteSettings;
+    ImGui::Checkbox("Light sprites", &l.enabled);
+    ImGui::SameLine();
+    ImGui::Checkbox("Bloom", &l.bloom);
+    ImGui::SameLine();
+    ImGui::Checkbox("Runway lights", &m_runwayLightsOn);
+    ImGui::Checkbox("Nav lights", &m_navLights.navigation);
+    ImGui::SameLine();
+    ImGui::Checkbox("Strobes", &m_navLights.strobes);
+    ImGui::Text("Sprites: %d", m_lightSprites->spritesDrawn());
+    ImGui::SliderFloat("Sprite brightness", &l.intensityScale, 0.05f, 20.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
+    ImGui::SliderFloat("Daylight dimming", &l.daylightDim, 0.0f, 50.0f);
+    ImGui::SliderFloat("Fog on lights", &l.fogPenetration, 0.0f, 1.0f);
+    ImGui::SliderFloat("Min radius (px)", &l.minPixelRadius, 0.3f, 3.0f);
+    ImGui::SliderFloat("Bloom strength", &l.bloomStrength, 0.0f, 2.0f);
+    ImGui::SliderFloat("Bloom radius", &l.bloomRadius, 0.5f, 3.0f);
+    ImGui::SliderFloat("Bloom falloff", &l.bloomFalloff, 0.1f, 1.0f);
+    ImGui::SliderFloat("After-cloud distance (m)", &l.nearSplit, 10.0f, 3000.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
 }
 
 void SandboxApp::cloudsUi() {

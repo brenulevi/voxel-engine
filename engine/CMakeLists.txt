@@ -7,6 +7,7 @@ add_library(voxel_engine STATIC
     src/render/GLDebug.cpp
     src/render/VoxelRenderer.cpp
     src/render/CloudRenderer.cpp
+    src/render/LightSprites.cpp
     src/world/VoxelObject.cpp
     src/world/Scene.cpp
     src/world/Material.cpp
@@ -14,8 +15,10 @@ add_library(voxel_engine STATIC
     src/world/Noise.cpp
     src/world/TerrainMap.cpp
     src/world/Terrain.cpp
+    src/world/RunwayLights.cpp
     src/physics/PhysicsWorld.cpp
     src/vehicles/Airplane.cpp
+    src/vehicles/NavLights.cpp
     src/io/VoxFile.cpp
     src/debug/ImGuiLayer.cpp)
 add_library(Voxel::Engine ALIAS voxel_engine)

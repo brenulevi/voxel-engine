@@ -30,15 +30,16 @@ struct LightSpriteSettings {
     float intensityScale = 1.0f;
     // Lights are hard to see against a bright day: brightness is divided by 1 + daylightDim *
     // luminance(sunColor), so they glow at night and are faint dots by day.
-    float daylightDim = 4.0f;
+    float daylightDim = 20.0f;
     // Fraction of the height fog's extinction applied to lights (haze hides lights less than it
     // hides hills: most of what fog does to a far hill is scatter sky light over it).
     float fogPenetration = 0.5f;
     float minPixelRadius = 0.7f; // a far light never gets smaller than this (no shimmer)
     float maxRadiance = 400.0f;  // clamp for the brightest pixel of a sprite
     bool bloom = true;
-    float bloomStrength = 0.35f;
+    float bloomStrength = 0.12f;
     float bloomRadius = 1.0f;   // spread of each upsample step
+    float bloomFalloff = 0.6f;  // each coarser (wider) bloom level counts this much less
     // Lights nearer than this are drawn after the clouds (so a cloud behind them doesn't cover
     // them), farther ones before (so clouds in front hide them). Faded over the last 25%.
     float nearSplit = 300.0f;
@@ -50,7 +51,7 @@ struct LightSpriteSettings {
 class LightSpriteRenderer {
 public:
     enum Pass { kFar, kNear };
-    static constexpr int kBloomLevels = 6;
+    static constexpr int kBloomLevels = 5;
 
     explicit LightSpriteRenderer(const std::string& shaderDir);
     ~LightSpriteRenderer();
