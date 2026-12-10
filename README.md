@@ -238,3 +238,13 @@ light enough to see across the map and thinner from high up.
 
 Limits: no undo yet, damage isn't saved in the map file, and dynamic objects resting
 on ground you are brushing can drop until the tiles are rebuilt.
+
+## Clouds
+
+`CloudRenderer` draws three layers of voxel clouds over the frame: stratus (a low sheet, off by default),
+cumulus with cumulonimbus towers, and cirrus. Each layer is a grid of big voxels (40-60 m) that repeats in x and z
+and drifts with the wind. It is raymarched at half resolution against the scene depth (DDA, skipping empty 8x8x8
+bricks) and upsampled with depth-aware weights. Sunlight through every voxel is baked by a compute shader when the
+sun or the clouds change. Clouds also shade the sunlight on everything below them: `sunShadow()` in
+`lighting.glsl` multiplies in `cloudShadow()`, so call `CloudRenderer::prepare()` before `VoxelRenderer::render()`.
+The sandbox's debug panel (F1) has a Clouds section with every setting.

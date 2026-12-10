@@ -195,6 +195,7 @@ public:
     static void prepare(VoxelObject& object);
 
     const VoxelRenderStats& stats() const { return m_stats; }
+    unsigned depthTexture() const { return m_depth; } // reversed-Z scene depth of the last render()
 
     // CPU time spent building occupancy bricks since start, per role (0 objects, 1 near terrain,
     // 2 far terrain): full builds (new volume or palette change) and partial ones (edited chunks).

@@ -117,6 +117,7 @@ voxel::VoxelObject makeCrate(int size) {
 
 void SandboxApp::onInit() {
     m_voxelRenderer = std::make_unique<voxel::VoxelRenderer>(engineAssetPath("shaders"));
+    m_cloudRenderer = std::make_unique<voxel::CloudRenderer>(engineAssetPath("shaders"));
     m_scene = std::make_unique<voxel::Scene>();
 
     m_camera.position = {-6.0f, 5.0f, 14.0f};
@@ -184,6 +185,7 @@ void SandboxApp::onShutdown() {
     m_terrain.reset(); // waits for background generation
     m_frameLog.reset();
     m_scene.reset(); // free GPU volumes and bodies while the context is alive
+    m_cloudRenderer.reset();
     m_voxelRenderer.reset();
 }
 
@@ -248,6 +250,7 @@ void SandboxApp::loadVoxModels() {
 
 void SandboxApp::reloadShaders() {
     m_voxelRenderer->reloadShaders();
+    m_cloudRenderer->reloadShaders();
     voxel::log::info("Shaders reloaded");
 }
 
@@ -515,6 +518,13 @@ void SandboxApp::readProfileEnv() {
     if (const char* v = env("PROFILE_COARSE_DIV")) { m_renderSettings.coarseDepthDiv = std::atoi(v); any = true; }
     if (const char* v = env("PROFILE_COARSE_TOGGLE")) { m_profileCoarseToggle = std::atof(v); any = true; }
     if (const char* v = env("PROFILE_COUNT")) { m_renderSettings.countFragments = std::atoi(v) != 0; any = true; }
+    if (const char* v = env("PROFILE_CLOUDS")) { m_cloudSettings.enabled = std::atoi(v) != 0; any = true; }
+    if (const char* v = env("PROFILE_CLOUD_COVERAGE")) m_cloudSettings.convective.coverage = float(std::atof(v));
+    if (const char* v = env("PROFILE_CLOUD_CB")) m_cloudSettings.convective.cumulonimbus = float(std::atof(v));
+    if (const char* v = env("PROFILE_CLOUD_STRATUS")) m_cloudSettings.stratus.enabled = std::atoi(v) != 0;
+    if (const char* v = env("PROFILE_CLOUD_CIRRUS")) m_cloudSettings.cirrus.enabled = std::atoi(v) != 0;
+    if (const char* v = env("PROFILE_CLOUD_SHADOWS")) m_cloudSettings.shadows = std::atoi(v) != 0;
+    if (const char* v = env("PROFILE_CLOUD_DIV")) m_cloudSettings.resolutionDiv = std::atoi(v);
     // Features of setProfileFeature, set once at startup.
     const std::pair<const char*, int> kFeatureVars[] = {{"PROFILE_STREAM", 5}, {"PROFILE_COARSE_SHADOWS", 6},
                                                         {"PROFILE_SSAO_HALF", 7}, {"PROFILE_SSAO_TEMPORAL", 8},
@@ -789,6 +799,7 @@ void SandboxApp::onUpdate(double dt) {
     m_frameRow.t = m_profileStart > 0.0 ? glfwGetTime() - m_profileStart : 0.0;
     m_frameRow.physicsMs = m_cpuPhysicsMs;
     m_frameRow.physicsSteps = m_physicsSteps;
+    m_cloudRenderer->update(float(dt), m_cloudSettings);
 
     // Mouse look is always on; Tab frees the cursor for the panels (then hold RMB to look).
     if (!voxel::ImGuiLayer::wantsKeyboard() && in.keyPressed(GLFW_KEY_TAB)) m_freeCursor = !m_freeCursor;
@@ -839,8 +850,12 @@ void SandboxApp::onRender(double alpha) {
     // The renderer clears and draws sky, ground, shadows and voxel objects.
     const auto t0 = std::chrono::steady_clock::now();
     if (m_abStage > 0 && m_screenshotAB != 2) setProfileFeature(m_screenshotAB, m_abStage <= 3); // PROFILE_SCREENSHOT_AB
+    m_cloudRenderer->prepare(m_renderSettings, m_cloudSettings); // cloud shadows, before the scene is lit
     m_voxelRenderer->render(m_scene->objects(), m_lights, m_camera, window().aspectRatio(), m_renderSettings,
                             m_paused ? 1.0f : static_cast<float>(alpha));
+    m_cloudRenderer->setGpuTimer(m_renderSettings.gpuTimers);
+    m_cloudRenderer->render(m_camera, window().aspectRatio(), m_renderSettings, m_cloudSettings,
+                            m_voxelRenderer->depthTexture(), window().framebufferSize());
     m_cpuRenderMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
     m_frameRow.renderMs = m_cpuRenderMs;
     m_frameRow.render = m_voxelRenderer->stats();
@@ -967,6 +982,8 @@ void SandboxApp::onImGui() {
     ImGui::ColorEdit3("Sun color", &m_renderSettings.sunColor.x, ImGuiColorEditFlags_HDR | ImGuiColorEditFlags_Float);
     ImGui::ColorEdit3("Sky color", &m_renderSettings.skyColor.x, ImGuiColorEditFlags_Float);
 
+    cloudsUi();
+
     ImGui::SeparatorText("Point lights");
     bool night = m_night;
     if (ImGui::Checkbox("Night (N)", &night)) setNight(night);
@@ -1077,4 +1094,43 @@ void SandboxApp::onImGui() {
     ImGui::End();
 
     if (m_showImGuiDemo) ImGui::ShowDemoWindow(&m_showImGuiDemo);
+}
+
+void SandboxApp::cloudsUi() {
+    ImGui::SeparatorText("Clouds");
+    voxel::CloudSettings& c = m_cloudSettings;
+    ImGui::Checkbox("Clouds", &c.enabled);
+    ImGui::SameLine();
+    ImGui::Checkbox("Face shading", &c.faceShading);
+    ImGui::SameLine();
+    if (m_renderSettings.gpuTimers) ImGui::Text("GPU %.2f ms", m_cloudRenderer->gpuMs());
+    else ImGui::TextDisabled("(GPU timers off)");
+    ImGui::Checkbox("Cloud shadows", &c.shadows);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(150.0f);
+    ImGui::SliderFloat("Shadow strength", &c.shadowStrength, 0.0f, 1.0f);
+    static const char* kNames[] = {"Stratus (low sheet)", "Cumulus + cumulonimbus", "Cirrus (high streaks)"};
+    for (int i = 0; i < voxel::kCloudLayerCount; ++i) {
+        voxel::CloudLayerSettings& L = c.layer(i);
+        ImGui::PushID(i);
+        ImGui::Checkbox("##on", &L.enabled);
+        ImGui::SameLine();
+        if (ImGui::TreeNode(kNames[i])) {
+            ImGui::SliderFloat("Coverage", &L.coverage, 0.0f, 1.0f);
+            if (i == voxel::kCloudConvective) ImGui::SliderFloat("Cumulonimbus", &L.cumulonimbus, 0.0f, 1.0f);
+            ImGui::SliderFloat("Density", &L.density, 0.0005f, 0.2f, "%.4f", ImGuiSliderFlags_Logarithmic);
+            ImGui::SliderFloat("Base (m)", &L.baseHeight, 100.0f, 12000.0f, "%.0f");
+            ImGui::SliderFloat("Voxel (m)", &L.voxelSize, 5.0f, 150.0f, "%.1f");
+            ImGui::SliderFloat("Wind scale", &L.windScale, 0.0f, 5.0f);
+            ImGui::SliderFloat("Seed", &L.seed, 0.0f, 100.0f, "%.0f");
+            ImGui::Text("%d voxels thick = %.0f m", voxel::CloudRenderer::kGridY[i], voxel::CloudRenderer::kGridY[i] * L.voxelSize);
+            ImGui::TreePop();
+        }
+        ImGui::PopID();
+    }
+    ImGui::SliderFloat2("Wind (m/s)", &c.wind.x, -50.0f, 50.0f, "%.1f");
+    ImGui::SliderFloat("Cloud ambient", &c.ambient, 0.0f, 3.0f);
+    ImGui::SliderFloat("Silver lining", &c.silverLining, 0.0f, 1.0f);
+    ImGui::SliderFloat("Cloud distance (m)", &c.maxDistance, 2000.0f, 60000.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
+    ImGui::SliderInt("Cloud resolution 1/", &c.resolutionDiv, 1, 4);
 }

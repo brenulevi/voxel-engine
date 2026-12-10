@@ -1,0 +1,20 @@
+#version 460 core
+// Max density of each 8x8x8 brick of a cloud layer, for empty-space skipping in the raymarch.
+#include "clouds_common.glsl"
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(r8, binding = 0) uniform writeonly image3D uBricks;
+uniform sampler3D uDensity;
+uniform ivec3 uDims; // voxels
+
+void main() {
+    ivec3 b = ivec3(gl_GlobalInvocationID);
+    ivec3 bricks = (uDims + kCloudBrick - 1) / kCloudBrick;
+    if (any(greaterThanEqual(b, bricks))) return;
+    float m = 0.0;
+    ivec3 lo = b * kCloudBrick, hi = min(lo + kCloudBrick, uDims);
+    for (int z = lo.z; z < hi.z; ++z)
+        for (int y = lo.y; y < hi.y; ++y)
+            for (int x = lo.x; x < hi.x; ++x) m = max(m, texelFetch(uDensity, ivec3(x, y, z), 0).r);
+    imageStore(uBricks, b, vec4(m));
+}

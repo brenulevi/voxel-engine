@@ -6,6 +6,7 @@ add_library(voxel_engine STATIC
     src/render/Camera.cpp
     src/render/GLDebug.cpp
     src/render/VoxelRenderer.cpp
+    src/render/CloudRenderer.cpp
     src/world/VoxelObject.cpp
     src/world/Scene.cpp
     src/world/Material.cpp

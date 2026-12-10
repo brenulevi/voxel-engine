@@ -1,0 +1,30 @@
+#version 460 core
+// Bakes, for every cloud voxel center of one layer, the cloud density between it and the sun (r)
+// and between it and the top of the layer (g), in "full voxels" (sum of density x voxels crossed).
+// The raymarch scales these by extinction x voxel size, so the density slider needs no rebake.
+// The bottom row (y = 0) also gives the cloud shadows on the ground (lighting.glsl).
+#include "clouds_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 8) in;
+layout(rg16f, binding = 0) uniform writeonly image3D uLight;
+uniform sampler3D uDensity;
+uniform ivec3 uDims;
+uniform vec3 uSunDir; // toward the sun
+
+void main() {
+    ivec3 cell = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(cell, uDims))) return;
+    vec3 c = vec3(cell) + 0.5;
+    float own = 0.5 * texelFetch(uDensity, cell, 0).r;
+
+    float sun = own;
+    for (int i = 1; i <= 160 && sun < 40.0; ++i) {
+        vec3 p = c + uSunDir * float(i);
+        if (p.y < 0.0 || p.y >= float(uDims.y)) break;
+        sun += texelFetch(uDensity, wrapCell(ivec3(floor(p))), 0).r;
+    }
+    float up = own;
+    for (int y = cell.y + 1; y < uDims.y; ++y) up += texelFetch(uDensity, ivec3(cell.x, y, cell.z), 0).r;
+
+    imageStore(uLight, cell, vec4(sun, up, 0.0, 0.0));
+}

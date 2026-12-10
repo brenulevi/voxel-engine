@@ -1,0 +1,208 @@
+#version 460 core
+// Cloud raymarch, at low resolution. For each cloud layer the ray crosses (nearest first), walks its
+// voxel grid cell by cell (DDA, exact voxel boundaries, so the clouds are blocky), jumping over empty
+// 8x8x8 bricks, from the camera up to the scene depth, integrating light and transmittance.
+// Out: rgb = in-scattered light (HDR, premultiplied), a = transmittance; and the scene distance this
+// pixel used, for the depth-aware upsample.
+in vec2 vNdc;
+
+#include "lighting.glsl"
+#include "clouds_common.glsl"
+
+const int kLayers = 3;
+uniform sampler2D uSceneDepth; // reversed Z
+// Per layer: density (r8, texelFetch), light (rg16f, linear, repeat in x/z), bricks (r8, texelFetch).
+uniform sampler3D uDensity0, uDensity1, uDensity2;
+uniform sampler3D uLight0, uLight1, uLight2;
+uniform sampler3D uBricks0, uBricks1, uBricks2;
+uniform vec3 uLayerOrigin[kLayers]; // world position of the grid's (0, 0, 0) corner
+uniform float uLayerVoxel[kLayers];
+uniform float uLayerSigma[kLayers]; // extinction per meter in a full voxel
+uniform int uLayerY[kLayers];       // grid height in voxels
+uniform int uLayerOn[kLayers];
+uniform mat4 uInvViewProj;
+uniform float uMaxDist;
+uniform float uAmbient;
+uniform float uSilver;
+uniform int uFaceShading;
+
+layout(location = 0) out vec4 outColor;
+layout(location = 1) out float outDist;
+
+float fetchDensity(int l, ivec3 c) {
+    switch (l) {
+    case 0: return texelFetch(uDensity0, c, 0).r;
+    case 1: return texelFetch(uDensity1, c, 0).r;
+    default: return texelFetch(uDensity2, c, 0).r;
+    }
+}
+float fetchBrick(int l, ivec3 b) {
+    switch (l) {
+    case 0: return texelFetch(uBricks0, b, 0).r;
+    case 1: return texelFetch(uBricks1, b, 0).r;
+    default: return texelFetch(uBricks2, b, 0).r;
+    }
+}
+vec2 sampleLight(int l, vec3 uvw) {
+    switch (l) {
+    case 0: return textureLod(uLight0, uvw, 0.0).rg;
+    case 1: return textureLod(uLight1, uvw, 0.0).rg;
+    default: return textureLod(uLight2, uvw, 0.0).rg;
+    }
+}
+
+float hg(float c, float g) { // Henyey-Greenstein, normalized so isotropic = 1
+    float g2 = g * g;
+    return (1.0 - g2) / pow(1.0 + g2 - 2.0 * g * c, 1.5);
+}
+
+// Ray against the layer's slab, clipped to [0, tMax]. Returns (enter, exit); enter >= exit = missed.
+vec2 slab(int l, vec3 ro, vec3 rd, float tMax) {
+    float y0 = uLayerOrigin[l].y, y1 = y0 + float(uLayerY[l]) * uLayerVoxel[l];
+    if (uLayerOn[l] == 0) return vec2(1.0, 0.0);
+    if (abs(rd.y) < 1e-6) return (ro.y < y0 || ro.y > y1) ? vec2(1.0, 0.0) : vec2(0.0, tMax);
+    float a = (y0 - ro.y) / rd.y, b = (y1 - ro.y) / rd.y;
+    return vec2(max(min(a, b), 0.0), min(max(a, b), tMax));
+}
+
+vec3 gSunDir;
+float gPhase;
+vec3 gAmbTop, gAmbBottom;
+
+void marchLayer(int l, vec3 ro, vec3 rd, vec2 span, inout float T, inout vec3 light, inout float firstHit) {
+    vec3 o = uLayerOrigin[l];
+    float vs = uLayerVoxel[l];
+    float sigmaL = uLayerSigma[l];
+    int ny = uLayerY[l];
+    vec3 dims = vec3(kCloudXZ, ny, kCloudXZ);
+    float tB = span.y;
+    ivec3 stepDir = ivec3(sign(rd));
+    vec3 rdSafe = mix(rd, vec3(1e-8), equal(rd, vec3(0.0)));
+    vec3 inv = 1.0 / rdSafe;
+    vec3 tDelta = vs * abs(inv);
+    float fadeStart = uMaxDist * 0.5;
+
+    float t = span.x;
+    ivec3 cell;
+    vec3 tNext;
+    int lastAxis = -1;
+    bool prevEmpty = true;
+    bool setup = true;
+    for (int i = 0; i < 320; ++i) {
+        if (setup) { // (re)start the DDA at t
+            vec3 g = (ro + rd * (t + 0.01 * vs) - o) / vs;
+            cell = ivec3(floor(g));
+            cell.y = clamp(cell.y, 0, ny - 1);
+            vec3 boundary = vec3(cell) + max(vec3(stepDir), vec3(0.0));
+            tNext = t + (boundary - (ro + rd * t - o) / vs) * vs * inv;
+            tNext = mix(tNext, vec3(1e30), equal(stepDir, ivec3(0)));
+            setup = false;
+        }
+        ivec3 wc = wrapCell(cell);
+        if (fetchBrick(l, wc / kCloudBrick) == 0.0) {
+            // Empty brick: jump to where the ray leaves it.
+            ivec3 bmin = (cell >> 3) << 3; // floor to the brick (arithmetic shift floors negatives)
+            vec3 exitPlane = vec3(bmin) + mix(vec3(0.0), vec3(kCloudBrick), greaterThan(rd, vec3(0.0)));
+            vec3 tp = (exitPlane * vs + o - ro) * inv;
+            tp = mix(tp, vec3(1e30), equal(stepDir, ivec3(0)));
+            int axis = tp.x <= tp.y ? (tp.x <= tp.z ? 0 : 2) : (tp.y <= tp.z ? 1 : 2);
+            float tb = tp[axis];
+            if (tb >= tB) break;
+            t = tb;
+            lastAxis = axis;
+            prevEmpty = true;
+            setup = true;
+            continue;
+        }
+
+        float tExit = min(min(tNext.x, tNext.y), tNext.z);
+        float tEnd = min(tExit, tB);
+        float seg = tEnd - t;
+        float d = fetchDensity(l, wc);
+        if (d > 0.0 && seg > 0.0) {
+            float fade = 1.0 - smoothstep(fadeStart, uMaxDist, t);
+            float sigma = d * sigmaL * fade;
+            vec3 gm = (ro + rd * (t + 0.5 * seg) - o) / vs;
+            vec2 L = sampleLight(l, gm / dims);
+            float tauSun = L.r * sigmaL * vs;
+            float tauUp = L.g * sigmaL * vs;
+            // Sunlight with a cheap multiple-scattering approximation (3 octaves, each one
+            // less extinct and less directional).
+            float sunT = exp(-tauSun) * gPhase + 0.6 * exp(-tauSun * 0.25) * mix(1.0, gPhase, 0.3)
+                       + 0.35 * exp(-tauSun * 0.06);
+            float face = 1.0, faceUp = 1.0;
+            if (uFaceShading != 0 && prevEmpty && lastAxis >= 0) {
+                // The ray came in through a voxel face: light it like a surface so the blocks read.
+                vec3 n = vec3(0.0);
+                n[lastAxis] = -float(stepDir[lastAxis]);
+                face = mix(0.55, 1.25, clamp(dot(n, gSunDir) * 0.5 + 0.5, 0.0, 1.0));
+                faceUp = 0.85 + 0.25 * n.y;
+            }
+            vec3 amb = mix(gAmbBottom, gAmbTop, clamp(gm.y / float(ny), 0.0, 1.0)) * mix(0.35, 1.0, exp(-tauUp * 0.1)) * faceUp;
+            vec3 S = uSunColor * sunT * face + amb * uAmbient;
+            float segT = exp(-sigma * seg);
+            light += T * S * (1.0 - segT);
+            T *= segT;
+            if (firstHit < 0.0) firstHit = t;
+            prevEmpty = false;
+            if (T < 0.01) { T = 0.0; return; }
+        } else {
+            prevEmpty = true;
+        }
+        if (tExit >= tB) break;
+        int axis = tNext.x <= tNext.y ? (tNext.x <= tNext.z ? 0 : 2) : (tNext.y <= tNext.z ? 1 : 2);
+        cell[axis] += stepDir[axis];
+        tNext[axis] += tDelta[axis];
+        lastAxis = axis;
+        t = tExit;
+        if (cell.y < 0 || cell.y >= ny) break;
+    }
+}
+
+void main() {
+    vec2 uv = vNdc * 0.5 + 0.5;
+    vec4 np = uInvViewProj * vec4(vNdc, 1.0, 1.0);
+    vec3 ro = uCameraPos;
+    vec3 rd = normalize(np.xyz / np.w - ro);
+
+    float depth = textureLod(uSceneDepth, uv, 0.0).r;
+    float sceneDist = 1e6;
+    if (depth > 0.0) {
+        vec4 w = uInvViewProj * vec4(vNdc, depth, 1.0);
+        sceneDist = length(w.xyz / w.w - ro);
+    }
+    outDist = sceneDist;
+    float tMax = min(sceneDist, uMaxDist);
+
+    gSunDir = normalize(uSunDir);
+    float cosSun = dot(rd, gSunDir);
+    // Forward scattering lobe for the silver lining, plus a weak back lobe.
+    gPhase = mix(1.0, 0.75 * hg(cosSun, 0.75) + 0.25 * hg(cosSun, -0.2), uSilver);
+    gAmbTop = mix(uHorizonColor, uSkyColor, 0.6) * 0.9;
+    gAmbBottom = uHorizonColor * 0.35 + uGroundColor;
+
+    // Layers in the order the ray meets them.
+    vec2 span[kLayers];
+    int order[kLayers];
+    for (int l = 0; l < kLayers; ++l) { span[l] = slab(l, ro, rd, tMax); order[l] = l; }
+    for (int a = 1; a < kLayers; ++a)
+        for (int b = a; b > 0 && span[order[b]].x < span[order[b - 1]].x; --b) {
+            int tmp = order[b]; order[b] = order[b - 1]; order[b - 1] = tmp;
+        }
+
+    float T = 1.0;
+    vec3 light = vec3(0.0);
+    float firstHit = -1.0;
+    for (int k = 0; k < kLayers && T > 0.0; ++k) {
+        int l = order[k];
+        if (span[l].x < span[l].y) marchLayer(l, ro, rd, span[l], T, light, firstHit);
+    }
+
+    if (T < 0.999) {
+        // Aerial perspective: fog the clouds' average color at the first hit.
+        vec3 c = light / (1.0 - T);
+        c = applyFog(c, ro + rd * firstHit);
+        light = c * (1.0 - T);
+    }
+    outColor = vec4(light, T);
+}

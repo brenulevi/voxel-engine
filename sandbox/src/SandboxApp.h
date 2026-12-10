@@ -1,6 +1,7 @@
 #pragma once
 #include "voxel/core/Application.h"
 #include "voxel/render/Camera.h"
+#include "voxel/render/CloudRenderer.h"
 #include "voxel/render/Shader.h"
 #include "voxel/render/VoxelRenderer.h"
 #include "voxel/world/Scene.h"
@@ -51,6 +52,9 @@ private:
 
     std::unique_ptr<voxel::VoxelRenderer> m_voxelRenderer;
     voxel::VoxelRenderSettings m_renderSettings;
+    std::unique_ptr<voxel::CloudRenderer> m_cloudRenderer;
+    voxel::CloudSettings m_cloudSettings;
+    void cloudsUi();
     std::vector<voxel::PointLight> m_lights; // placed with L, cleared on rebuild
     voxel::PointLight m_newLight;            // template for the next placed light
     bool m_night = false;

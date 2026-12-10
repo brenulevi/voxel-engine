@@ -39,8 +39,10 @@ vec3 shadowInCascade(int c, vec3 worldPos, vec3 n) {
     return sum / 9.0 * texture(uShadowTint, vec3(q.xy, float(c))).rgb;
 }
 
-// Sunlight reaching worldPos: 0 = fully shadowed, 1 = lit, colored where it passed through glass.
-vec3 sunShadow(vec3 worldPos, vec3 n) {
+#include "cloud_shadow.glsl"
+
+// Sunlight reaching worldPos through the shadow cascades (see sunShadow).
+vec3 sunShadowCascades(vec3 worldPos, vec3 n) {
     if (uShadowsEnabled == 0) return vec3(1.0);
     int c = cascadeIndex(worldPos);
     if (c >= kCascades) return vec3(1.0);
@@ -55,6 +57,10 @@ vec3 sunShadow(vec3 worldPos, vec3 n) {
     }
     return s;
 }
+
+// Sunlight reaching worldPos: 0 = fully shadowed, 1 = lit, colored where it passed through glass,
+// dimmed under clouds.
+vec3 sunShadow(vec3 worldPos, vec3 n) { return sunShadowCascades(worldPos, n) * cloudShadow(worldPos); }
 
 vec3 cascadeTint(vec3 worldPos) {
     if (uShowCascades == 0) return vec3(1.0);
