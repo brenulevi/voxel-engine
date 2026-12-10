@@ -26,12 +26,13 @@ enum CloudLayer { kCloudStratus, kCloudConvective, kCloudCirrus, kCloudLayerCoun
 
 struct CloudSettings {
     bool enabled = true;
+    // Heights are kept low enough for the trainer (about 5 m/s climb) to reach and fly through.
     // Stratus: a flat, low grey sheet with holes (overcast days).
-    CloudLayerSettings stratus{false, 450.0f, 40.0f, 0.6f, 0.03f, 0.0f, 0.0f, 0.8f};
+    CloudLayerSettings stratus{false, 250.0f, 40.0f, 0.6f, 0.03f, 0.0f, 0.0f, 0.8f};
     // Convective: cumulus puffs, plus cumulonimbus towers (dark bases, anvil tops) up to ~6 km.
-    CloudLayerSettings convective{true, 900.0f, 60.0f, 0.45f, 0.04f, 0.0f, 0.06f, 1.0f};
-    // Cirrus: thin, wispy streaks very high up.
-    CloudLayerSettings cirrus{true, 7500.0f, 60.0f, 0.5f, 0.004f, 0.0f, 0.0f, 2.5f};
+    CloudLayerSettings convective{true, 400.0f, 60.0f, 0.45f, 0.04f, 0.0f, 0.06f, 1.0f};
+    // Cirrus: thin, wispy streaks high up.
+    CloudLayerSettings cirrus{true, 3000.0f, 60.0f, 0.5f, 0.004f, 0.0f, 0.0f, 2.5f};
 
     glm::vec2 wind{10.0f, 4.0f};  // m/s in x, z
     float maxDistance = 40000.0f; // clouds fade out towards this distance (m)

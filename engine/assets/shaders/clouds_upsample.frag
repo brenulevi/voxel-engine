@@ -9,7 +9,7 @@ in vec2 vNdc;
 uniform sampler2D uCloudColor; // rgb light (premultiplied, HDR), a transmittance
 uniform sampler2D uCloudDist;  // scene distance the low-res pixel used
 uniform sampler2D uSceneDepth;
-uniform mat4 uInvViewProj;
+uniform mat4 uInvViewProj;     // camera-relative: view without the translation
 uniform vec2 uLowSize;
 
 out vec4 fragColor;
@@ -20,7 +20,7 @@ void main() {
     float dist = 1e6;
     if (depth > 0.0) {
         vec4 w = uInvViewProj * vec4(vNdc, depth, 1.0);
-        dist = length(w.xyz / w.w - uCameraPos);
+        dist = length(w.xyz / w.w); // camera-relative
     }
 
     vec2 lp = uv * uLowSize - 0.5;

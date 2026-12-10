@@ -204,7 +204,9 @@ void CloudRenderer::render(const Camera& camera, float aspect, const VoxelRender
     glDisable(GL_CULL_FACE);
     glDepthMask(GL_FALSE);
 
-    const glm::mat4 invViewProj = glm::inverse(camera.projection(aspect) * camera.view());
+    // Camera-relative (rotation only): unprojecting with the full view matrix loses the ray's
+    // direction to float precision a few km from the origin, and the clouds shake as the camera moves.
+    const glm::mat4 invViewProj = glm::inverse(camera.projection(aspect) * glm::mat4(glm::mat3(camera.view())));
     const glm::vec3 sun = glm::normalize(ls.sunDirection);
     auto setLighting = [&](Shader& sh) {
         sh.set("uSunDir", sun);

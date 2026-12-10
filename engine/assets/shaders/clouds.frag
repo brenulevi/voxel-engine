@@ -20,7 +20,7 @@ uniform float uLayerVoxel[kLayers];
 uniform float uLayerSigma[kLayers]; // extinction per meter in a full voxel
 uniform int uLayerY[kLayers];       // grid height in voxels
 uniform int uLayerOn[kLayers];
-uniform mat4 uInvViewProj;
+uniform mat4 uInvViewProj; // camera-relative: view without the translation, so rays stay precise far from the origin
 uniform float uMaxDist;
 uniform float uAmbient;
 uniform float uSilver;
@@ -163,13 +163,13 @@ void main() {
     vec2 uv = vNdc * 0.5 + 0.5;
     vec4 np = uInvViewProj * vec4(vNdc, 1.0, 1.0);
     vec3 ro = uCameraPos;
-    vec3 rd = normalize(np.xyz / np.w - ro);
+    vec3 rd = normalize(np.xyz / np.w); // uInvViewProj is camera-relative (no translation)
 
     float depth = textureLod(uSceneDepth, uv, 0.0).r;
     float sceneDist = 1e6;
     if (depth > 0.0) {
         vec4 w = uInvViewProj * vec4(vNdc, depth, 1.0);
-        sceneDist = length(w.xyz / w.w - ro);
+        sceneDist = length(w.xyz / w.w);
     }
     outDist = sceneDist;
     float tMax = min(sceneDist, uMaxDist);
