@@ -268,6 +268,7 @@ void SandboxApp::spawnAirplane(glm::vec3 position, glm::quat rotation, float spe
     m_aimYaw = std::atan2(-f.x, -f.z);
     m_aimPitch = std::asin(std::clamp(f.y, -1.0f, 1.0f));
     m_aimCam.init = false;
+    m_aimPilot.reset();
     if (!m_flyCamera && !m_profileCam) { // so the terrain streams in around it right away
         if (m_mouseAim) updateAimCamera(1.0f);
         else updateChaseCamera(1.0f);
@@ -313,9 +314,12 @@ void SandboxApp::updateAirplaneControls(float dt) {
     auto& in = input();
     const bool keys = !m_flyCamera && !voxel::ImGuiLayer::wantsKeyboard();
     auto key = [&](int a, int b = -1) { return keys && (in.keyDown(a) || (b >= 0 && in.keyDown(b))) ? 1.0f : 0.0f; };
-    c.pitch = key(GLFW_KEY_S, GLFW_KEY_DOWN) - key(GLFW_KEY_W, GLFW_KEY_UP);
-    c.roll = key(GLFW_KEY_D, GLFW_KEY_RIGHT) - key(GLFW_KEY_A, GLFW_KEY_LEFT);
-    c.yaw = key(GLFW_KEY_E) - key(GLFW_KEY_Q);
+    m_keyStick.pitch = key(GLFW_KEY_S, GLFW_KEY_DOWN) - key(GLFW_KEY_W, GLFW_KEY_UP);
+    m_keyStick.roll = key(GLFW_KEY_D, GLFW_KEY_RIGHT) - key(GLFW_KEY_A, GLFW_KEY_LEFT);
+    m_keyStick.yaw = key(GLFW_KEY_E) - key(GLFW_KEY_Q);
+    c.pitch = m_keyStick.pitch; // with mouse aim, the pilot fills the axes not held (fixed step)
+    c.roll = m_keyStick.roll;
+    c.yaw = m_keyStick.yaw;
     c.throttle = std::clamp(c.throttle + (key(GLFW_KEY_LEFT_SHIFT, GLFW_KEY_RIGHT_SHIFT) - key(GLFW_KEY_LEFT_CONTROL, GLFW_KEY_RIGHT_CONTROL)) * 0.6f * dt, 0.0f, 1.0f);
     c.brakes = key(GLFW_KEY_B, GLFW_KEY_SPACE) > 0.0f;
     if (keys && in.keyPressed(GLFW_KEY_F)) c.flaps = c.flaps < 0.25f ? 0.5f : c.flaps < 0.75f ? 1.0f : 0.0f;
@@ -334,9 +338,24 @@ void SandboxApp::updateAirplaneControls(float dt) {
             m_aimYaw -= 0.15f * dt;
         }
     }
-    // The instructor flies towards the aim; held keys still override their axis.
-    if (m_mouseAim) m_airplane->aim = aimDirection();
-    else m_airplane->aim.reset();
+    if (!m_mouseAim) m_aimPilot.reset();
+}
+
+// Mouse aim: the virtual pilot works stick and rudder towards the aim every fixed step; keys still
+// override the axis they hold.
+void SandboxApp::flyMouseAim(float dt) {
+    if (!m_mouseAim || !m_airplane || !m_plane || m_plane->physicsBody == voxel::kInvalidBody) return;
+    auto& ph = m_scene->physics();
+    MouseAimPilot::State st;
+    st.rotation = m_plane->rotation;
+    st.angularVelocity = glm::inverse(m_plane->rotation) * ph.angularVelocity(m_plane->physicsBody);
+    st.velocity = ph.linearVelocity(m_plane->physicsBody);
+    const voxel::AirplaneControls a = m_aimPilot.fly(st, aimDirection(), dt);
+    auto& c = m_airplane->controls;
+    auto pick = [](float key, float pilot) { return std::abs(key) > 0.01f ? key : pilot; };
+    c.pitch = pick(m_keyStick.pitch, a.pitch);
+    c.roll = pick(m_keyStick.roll, a.roll);
+    c.yaw = pick(m_keyStick.yaw, a.yaw);
 }
 
 glm::vec3 SandboxApp::aimDirection() const {
@@ -759,8 +778,10 @@ void SandboxApp::onFixedUpdate(double dt) {
     if (m_paused) return;
     const auto t0 = std::chrono::steady_clock::now();
     if (m_plane && !m_scene->contains(m_plane)) m_plane = nullptr; // fell out of the world or was removed
-    if (m_plane && m_airplane)
+    if (m_plane && m_airplane) {
+        flyMouseAim(static_cast<float>(dt));
         m_airplane->fixedUpdate(*m_scene, *m_plane, static_cast<float>(dt), [this](float x, float z) { return groundHeight(x, z); });
+    }
     m_scene->fixedUpdate(static_cast<float>(dt));
     m_physicsThisFrameMs += std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ++m_physicsStepsThisFrame;

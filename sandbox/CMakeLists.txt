@@ -1,4 +1,4 @@
-add_executable(sandbox src/main.cpp src/SandboxApp.cpp src/FighterHud.cpp)
+add_executable(sandbox src/main.cpp src/SandboxApp.cpp src/FighterHud.cpp src/MouseAimPilot.cpp)
 target_link_libraries(sandbox PRIVATE Voxel::Engine)
 
 # Assets are read straight from the source tree during development,
@@ -13,5 +13,5 @@ else()
 endif()
 
 # Headless flight-model checks (no window): build/<preset>/sandbox/flighttest [trim|takeoff|stall|roll|damage]
-add_executable(flighttest tools/FlightTest.cpp)
+add_executable(flighttest tools/FlightTest.cpp src/MouseAimPilot.cpp)
 target_link_libraries(flighttest PRIVATE Voxel::Engine)

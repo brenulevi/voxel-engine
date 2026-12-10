@@ -1,5 +1,6 @@
 #pragma once
 #include "FighterHud.h"
+#include "MouseAimPilot.h"
 #include "voxel/core/Application.h"
 #include "voxel/render/Camera.h"
 #include "voxel/render/CloudRenderer.h"
@@ -105,6 +106,9 @@ private:
     } m_aimCam;
     glm::vec3 aimDirection() const;
     void moveAim(glm::vec2 mouseDelta);
+    void flyMouseAim(float dt);
+    MouseAimPilot m_aimPilot;
+    voxel::AirplaneControls m_keyStick; // stick and rudder from the keys this frame
     void updateAimCamera(float alpha);
     void drawAimMarkers();
 

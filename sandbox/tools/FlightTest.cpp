@@ -1,7 +1,9 @@
 // Headless flight-model checks: no window, just the Scene, Jolt and the airplane.
 //   flighttest            all scenarios
-//   flighttest <name>     one of: trim, takeoff, stall, roll, damage, aim, climb
+//   flighttest <name>     one of: trim, takeoff, stall, roll, damage, aim, turn, climb
+#include "../src/MouseAimPilot.h"
 #include "voxel/vehicles/Airplane.h"
+#include <optional>
 #include "voxel/world/Scene.h"
 #include <cmath>
 #include <cstdio>
@@ -17,6 +19,8 @@ struct Sim {
     Scene scene;
     VoxelObject* plane = nullptr;
     std::unique_ptr<Airplane> airplane;
+    std::optional<glm::vec3> aim; // when set, the game's mouse-aim pilot flies towards it
+    MouseAimPilot pilot;
     float t = 0.0f;
     double stepMs = 0.0;
     int steps = 0;
@@ -37,6 +41,17 @@ struct Sim {
         float nextLog = t;
         for (float end = t + seconds; t < end; t += dt) {
             if (pilot) pilot(*this);
+            if (aim) {
+                auto& ph = scene.physics();
+                MouseAimPilot::State st;
+                st.rotation = plane->rotation;
+                st.angularVelocity = glm::inverse(plane->rotation) * ph.angularVelocity(plane->physicsBody);
+                st.velocity = ph.linearVelocity(plane->physicsBody);
+                const AirplaneControls c = this->pilot.fly(st, *aim, dt);
+                airplane->controls.pitch = c.pitch;
+                airplane->controls.roll = c.roll;
+                airplane->controls.yaw = c.yaw;
+            }
             airplane->fixedUpdate(scene, *plane, dt, [](float, float) { return 0.0f; });
             scene.fixedUpdate(dt);
             stepMs += scene.physics().stats().lastStepMs;
@@ -50,9 +65,9 @@ struct Sim {
     void log() const {
         const auto& tm = airplane->telemetry();
         std::printf("[step %.2f ms] ", steps ? stepMs / steps : 0.0);
-        if (airplane->aim) { // how far the nose is from the aim
+        if (aim) { // how far the nose is from the aim
             const glm::vec3 nose = plane->rotation * glm::vec3(0, 0, -1);
-            std::printf("noseErr=%5.2f ", glm::degrees(std::acos(glm::clamp(glm::dot(nose, glm::normalize(*airplane->aim)), -1.0f, 1.0f))));
+            std::printf("noseErr=%5.2f ", glm::degrees(std::acos(glm::clamp(glm::dot(nose, glm::normalize(*aim)), -1.0f, 1.0f))));
         }
         const_cast<Sim*>(this)->stepMs = 0.0;
         const_cast<Sim*>(this)->steps = 0;
@@ -109,18 +124,28 @@ void aim() {
         const float y = glm::radians(yawDeg), p = glm::radians(pitchDeg);
         return glm::vec3(std::sin(y) * std::cos(p), std::sin(p), -std::cos(y) * std::cos(p));
     };
-    s.airplane->aim = dir(90, 15);
+    s.aim = dir(90, 15);
     s.run(12.0f, nullptr, 1.0f);
-    s.airplane->aim = dir(90, -30);
+    s.aim = dir(90, -30);
     s.run(8.0f, nullptr, 1.0f);
-    s.airplane->aim = dir(0, 0);
+    s.aim = dir(0, 0);
     s.run(15.0f, nullptr, 1.0f);
+}
+
+void turn() {
+    std::puts("== level turn: mouse aim 90 deg right on the horizon, then 120 deg left ==");
+    Sim s({0, 600, 0}, 50.0f, 0.8f);
+    auto dir = [](float yawDeg) { const float y = glm::radians(yawDeg); return glm::vec3(std::sin(y), 0.0f, -std::cos(y)); };
+    s.aim = dir(90);
+    s.run(10.0f, nullptr, 0.5f);
+    s.aim = dir(-30);
+    s.run(12.0f, nullptr, 0.5f);
 }
 
 void climb() {
     std::puts("== climb: full throttle, aim 10 deg up, from 100 m ==");
     Sim s({0, 100, 0}, 45.0f, 1.0f);
-    s.airplane->aim = glm::normalize(glm::vec3(0, std::sin(0.17f), -1));
+    s.aim = glm::normalize(glm::vec3(0, std::sin(0.17f), -1));
     s.run(300.0f, nullptr, 20.0f);
 }
 
@@ -144,5 +169,6 @@ int main(int argc, char** argv) {
     if (want("roll")) roll();
     if (want("damage")) damage();
     if (want("aim")) aim();
+    if (want("turn")) turn();
     if (want("climb")) climb();
 }

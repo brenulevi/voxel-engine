@@ -130,23 +130,10 @@ public:
     void attach(Scene& scene, VoxelObject& object);
     void fixedUpdate(Scene& scene, VoxelObject& object, float dt, const GroundHeightFn& groundHeight = {});
 
-    AirplaneControls controls;       // what the pilot asks for
-
-    // Mouse aim (War Thunder style): a world direction the pilot wants to fly towards. When set, an
-    // "instructor" works stick and rudder every step to turn the nose there: it banks into the turn
-    // and pulls, levels the wings once the nose is on target, and eases off near the stall. Axes of
-    // `controls` that are held (not zero, e.g. keys) override the instructor on that axis.
-    std::optional<glm::vec3> aim;
-    struct Instructor {
-        float pitchGain = 3.0f, pitchDamping = 0.9f;
-        float rollGain = 1.8f, rollDamping = 0.7f;
-        float maxBank = 1.2f;       // rad (70 deg)
-        float yawGain = 2.0f, yawDamping = 0.6f;
-        float maxAlpha = 0.19f;     // rad: pulls no harder than this angle of attack (stall is ~0.26)
-        float trimRate = 0.5f;      // how fast it learns the stick it needs to hold the nose on the aim (1/s)
-        float bankPerHeading = 2.5f; // bank (rad) per rad of heading error, up to maxBank
-    } instructor;
-    const AirplaneControls& lastInputs() const { return m_inputs; } // stick and rudder used, after the instructor
+    // What the pilot asks for: a player, or a game-side autopilot (e.g. a mouse-aim pilot) that
+    // sets these every fixed step before fixedUpdate.
+    AirplaneControls controls;
+    const AirplaneControls& lastInputs() const { return m_inputs; } // stick and rudder used this step
     const AirplaneControls& surfaces() const { return m_actual; } // after control surface travel time
     const AirplaneTelemetry& telemetry() const { return m_telemetry; }
     const AirplaneSpec& spec() const { return m_spec; }
@@ -166,8 +153,6 @@ private:
     bool m_hasPrev = false;
     float m_crashCooldown = 0.0f;
     void updateDamage(Scene& scene, VoxelObject& object);
-    AirplaneControls steer(glm::quat rotation, glm::vec3 angularVelocityLocal, float bodyAlpha, float dt);
-    float m_pitchTrim = 0.0f, m_yawTrim = 0.0f; // instructor's integral terms: hold the nose exactly on the aim
     AirplaneControls m_inputs;
     uint32_t m_massVersion = 0;      // object content version the mass and health were set for
     size_t m_fullSolidCount = 0;
