@@ -121,6 +121,7 @@ struct NetSession::Impl {
     crypto::Key tokenSecret{}, passwordKey{};
     uint64_t nonce = 0;
     bool challenged = false;
+    int responses = 0, passwordDenies = 0; // tries with this challenge; "wrong password" answers
     crypto::Key hostPub{}, token{}, c2h{}, h2c{};
     float handshakeTokens = 0.0f;
     double handshakeTokenTime = 0.0;
@@ -310,6 +311,8 @@ bool NetSession::join(const Address& hostAddr) {
     m->keys = crypto::generateKeyPair();
     m->passwordKey = crypto::passwordKey(settings.password, settings.protocolId);
     m->challenged = false;
+    m->passwordDenies = 0;
+    m->clockSamples.clear();
     if (!crypto::randomBytes(&m->nonce, sizeof(m->nonce))) {
         m_state = NetState::Failed;
         m_failure = NetFailure::Crypto;
@@ -504,6 +507,12 @@ void NetSession::sendHandshake() {
         I.rawSend(settings, m_socket, I.hostAddr, std::move(w.data));
         return;
     }
+    // No answer to several responses (the token may have been damaged on the way): a new challenge.
+    if (++I.responses > 6) {
+        I.challenged = false;
+        sendHandshake();
+        return;
+    }
     w.u8(kConnectResponse);
     w.u64(I.nonce);
     w.bytes(keySpan(I.keys.pub));
@@ -528,6 +537,7 @@ bool NetSession::clientHandshake(uint8_t type, std::span<const uint8_t> packet) 
         if (!sessionKeys(I.keys.priv, I.hostPub, I.keys.pub, I.hostPub, I.nonce, settings.protocolId, I.passwordKey, I.c2h, I.h2c))
             return false;
         I.challenged = true;
+        I.responses = 0;
         I.lastRequest = I.now;
         sendHandshake(); // the response, at once
         return true;
@@ -536,6 +546,13 @@ bool NetSession::clientHandshake(uint8_t type, std::span<const uint8_t> packet) 
         if (r.u64() != I.nonce) return false;
         const uint8_t reason = r.u8();
         if (!r.ok()) return false;
+        // A damaged challenge or response looks like a wrong password to the host: start over
+        // (with a new challenge) a couple of times before believing it.
+        if (reason == kDenyPassword && I.challenged && ++I.passwordDenies < 3) {
+            I.challenged = false;
+            I.lastRequest = -1e9;
+            return true;
+        }
         m_failure = reason == kDenyPassword ? NetFailure::WrongPassword : NetFailure::Full;
         log::warn("net: the host said no (", reason == kDenyPassword ? "wrong password" : "full", ")");
         m_state = NetState::Failed;
@@ -848,8 +865,10 @@ void NetSession::update(double now) {
             if (I.clockSamples.size() > 16) I.clockSamples.pop_front();
             const auto best = std::min_element(I.clockSamples.begin(), I.clockSamples.end(),
                                                [](const auto& a, const auto& b) { return a.rtt < b.rtt; });
-            // Ease toward it, so the shared clock never jumps (remote motion would hitch).
-            I.clockOffset += (best->offset - I.clockOffset) * 0.2;
+            // The first right away (the join's estimate is rough: its answer may be to an earlier
+            // try); then ease toward it, so the shared clock never jumps (remote motion would hitch).
+            if (I.clockSamples.size() == 1) I.clockOffset = best->offset;
+            else I.clockOffset += (best->offset - I.clockOffset) * 0.2;
             break;
         }
         case kPeer: {
@@ -1038,8 +1057,9 @@ void NetSession::update(double now) {
     // Packets, at the send rate.
     const double interval = 1.0 / std::max(settings.sendRate, 1.0f);
     for (Conn& c : I.conns) {
-        if (now - c.lastSend < interval) continue;
-        c.lastSend = now;
+        // On a steady schedule (a 60 Hz caller gets 30 sends a second, not every third frame).
+        if (now - c.lastSend < interval - 1e-4) continue;
+        c.lastSend = now - c.lastSend > 2.0 * interval ? now : c.lastSend + interval;
         // Entity states this connection hasn't had: ours, and (host) everyone else's but its own.
         for (auto& [id, e] : I.entities) {
             if (e.stateSeq == 0 || e.owner == c.peer) continue;
