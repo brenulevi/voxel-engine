@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <string>
 #include <vector>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -23,6 +24,13 @@ namespace voxel::net {
 //   jitter and loss. What an entity is (`kind`, spawn data, extra state bytes) is the game's.
 // - Clock: time() is the host's clock on every peer (clients estimate the offset from pings), so
 //   states from any peer line up.
+// - Security: every packet after the handshake is encrypted and authenticated (X25519 key exchange,
+//   ChaCha20-Poly1305), so nobody can read or change the traffic or replay it. Joining takes a
+//   handshake token, so packets with faked sender addresses can't take player slots or make the host
+//   do expensive work. With a password, only players who know it can join, and it also proves the host
+//   is the real one (without one, anyone who can reach the port can join). Incoming packets, queued
+//   messages and entities per player are limited, so a misbehaving peer can't flood the session; one
+//   that goes over the limits is dropped.
 // - Authority: the engine doesn't decide game rules. The usual pattern is that clients ask the host
 //   (a message to kHostPeer) and the host decides and tells everyone (kAllPeers), so all peers see
 //   world events (blasts, damage) in the same order.
@@ -49,13 +57,25 @@ struct NetSettings {
     // (relayed through the host, jitter): each entity's delay adapts (entityDelay).
     float interpolationDelay = 0.1f;
     float maxExtrapolation = 0.25f;   // s past the newest state before a remote entity stops
+    std::string password;             // empty: anyone who can reach the host may join
+    // Limits on what a peer may make this session do.
+    float maxPacketsPerSecond = 240.0f; // from one connection (more are dropped unread)
+    int maxPendingReliable = 4096;      // messages queued for or from one connection: over it, it's dropped
+    int maxEntitiesPerPeer = 256;
+    float maxHandshakesPerSecond = 50.0f; // key exchanges the host does for newcomers
     // Testing: simulated conditions on everything this session sends.
     float simulatedLoss = 0.0f;    // 0..1
     float simulatedLatency = 0.0f; // s, one way
     float simulatedJitter = 0.0f;  // s, random extra delay
+    float simulatedDuplicate = 0.0f;  // 0..1: sent twice (the copy a little later)
+    float simulatedCorruption = 0.0f; // 0..1: a random bit flipped
+    // Testing: sees every packet as it is sent (after encryption).
+    std::function<void(const Address& to, std::span<const uint8_t> packet)> packetTap;
 };
 
 enum class NetState { Offline, Connecting, Connected, Hosting, Failed };
+// Why joining failed (state() == Failed).
+enum class NetFailure { None, NoAnswer, Full, WrongPassword, Socket, Crypto };
 
 struct NetStats {
     int peers = 0;            // connected (for a client: 1 = the host)
@@ -64,6 +84,7 @@ struct NetStats {
     uint64_t packetsSent = 0, packetsReceived = 0;
     int reliablePending = 0;  // messages waiting for an acknowledgement
     int entities = 0;
+    uint64_t packetsRejected = 0; // not ours, corrupted, forged, replayed or over the rate limit
 };
 
 class NetSession {
@@ -82,6 +103,7 @@ public:
     void update(double now);
 
     NetState state() const { return m_state; }
+    NetFailure failure() const { return m_failure; }
     bool isHost() const { return m_state == NetState::Hosting; }
     bool online() const { return m_state == NetState::Hosting || m_state == NetState::Connected; }
     PeerId localPeer() const { return m_localPeer; }
@@ -116,10 +138,14 @@ public:
     NetSettings settings;
 
 private:
+    void sendHandshake();
+    bool clientHandshake(uint8_t type, std::span<const uint8_t> packet);
+    bool hostHandshake(const Address& from, uint8_t type, std::span<const uint8_t> packet);
     struct Impl;
     std::unique_ptr<Impl> m;
     UdpSocket m_socket;
     NetState m_state = NetState::Offline;
+    NetFailure m_failure = NetFailure::None;
     PeerId m_localPeer = kNoPeer;
 };
 

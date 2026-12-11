@@ -36,8 +36,11 @@ On Linux, GLFW needs the X11 and Wayland headers. On Debian/Ubuntu:
 
 ```
 sudo apt install build-essential cmake git libx11-dev libxrandr-dev libxinerama-dev \
-  libxcursor-dev libxi-dev libgl-dev libwayland-dev libxkbcommon-dev wayland-protocols
+  libxcursor-dev libxi-dev libgl-dev libwayland-dev libxkbcommon-dev wayland-protocols libssl-dev
 ```
+
+`libssl-dev` (OpenSSL's libcrypto) encrypts multiplayer traffic. On Windows, install OpenSSL (for example
+`vcpkg install openssl`) and point CMake at it with `OPENSSL_ROOT_DIR` if it isn't found.
 
 Then:
 
@@ -379,7 +382,25 @@ The engine's networking (`voxel/net`) is a small UDP layer with no dependencies:
   late its states arrive (more for one relayed through the host). Late joiners get every entity.
 - `time()` is the host's clock on every peer (clients estimate the offset from pings), so states
   from anyone line up.
-- `NetSettings::simulatedLoss/Latency/Jitter` make a bad network on purpose, for testing.
+- `NetSettings::simulatedLoss/Latency/Jitter/Duplicate/Corruption` make a bad network on purpose, for testing.
+
+Security. Only what the game sends travels (positions, game messages): nothing on the network can
+read files or run anything. On top of that:
+
+- Everything after the handshake is encrypted and authenticated: an X25519 key exchange gives each
+  connection its own keys, and every packet is sealed with ChaCha20-Poly1305 under a counter that is
+  never reused. Changed, forged or replayed packets are dropped unread.
+- Joining takes two round trips. The host first answers with a token bound to the newcomer's address
+  (an HMAC, good for 10-20 s) and keeps no state until it comes back, so packets with faked sender
+  addresses can't take player slots, and join requests are padded so the host's answer is never bigger
+  (no traffic amplification).
+- `NetSettings::password`: only players who know it can join, and it also proves to them that the host
+  is the real one (it is mixed into the session keys; it never goes over the network, and it's
+  stretched with PBKDF2 so guessing is slow). Without a password anyone who can reach the port can
+  join, and someone in the middle of the connection could pose as the host.
+- Limits: packets per second from each connection, join handshakes per second, queued reliable
+  messages and entities per player. A peer over the queue limits is dropped. Entity states with
+  nonsense values (NaN, absurd positions, far off the clock) are ignored.
 
 The engine doesn't make game rules. The sandbox's `game::Multiplayer` (sandbox/src/net) does:
 every player flies their own airplane and sees the others' (built from the same model, added as
@@ -393,13 +414,21 @@ NET_HOST=27015 ./build/release/sandbox/sandbox            # host
 NET_JOIN=127.0.0.1:27015 ./build/release/sandbox/sandbox  # another player (same map settings)
 ```
 
-The F1 panel has a Multiplayer section too (host, join, simulated loss and latency, stats).
+`NET_PASSWORD=...` (on everyone) keeps strangers out. The host also limits each player to a few
+blasts a second and ignores blasts with nonsense positions.
+
+The F1 panel has a Multiplayer section too (host, join, password, simulated loss and latency, stats).
 `NET_LOSS=0.1 NET_LATENCY=80 NET_JITTER=20` try a bad network. Everyone needs the same map (the
 generator is deterministic, so the same `MAP_SIZE` or the same `MAP_LOAD` file).
 `build/<preset>/sandbox/nettest [loss] [latency_ms] [jitter_ms]` checks the session headlessly: a host
 and three clients on loopback, the shared clock, reliable ordering through the relay, interpolation
-error against a known path, late join and leaving.
+error against a known path, late join and leaving, with some packets duplicated and corrupted on the
+way. Then the security checks: wrong, missing and right passwords, and an attacker throwing ~10,000
+junk packets (random bytes, made-up headers, corrupted and truncated copies of real ones) and a join
+flood at the host and a client while reliable messages keep flowing. Building it with
+`-fsanitize=address,undefined` checks the packet handling for memory errors too.
 
 Not yet: client-side prediction of shared physics objects (crates and debris are simulated by each
-player on their own), voxel damage on remote airplanes isn't sent, no NAT traversal or encryption,
-and the Windows socket code is untested.
+player on their own), voxel damage on remote airplanes isn't sent, no NAT traversal (the host
+forwards a UDP port to play over the internet), no host identity without a password, and the Windows
+socket code is untested.

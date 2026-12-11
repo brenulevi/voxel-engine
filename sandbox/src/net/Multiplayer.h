@@ -22,7 +22,7 @@ namespace game {
 //   made itself (an airplane crash) isn't made twice there. The host keeps the list and sends it
 //   to whoever joins later. Terrain::addCrater makes sure tiles that aren't loaded get them too.
 //
-// Start with NET_HOST=port or NET_JOIN=host:port (NET_LOSS=0..1, NET_LATENCY=ms, NET_JITTER=ms to
+// Start with NET_HOST=port or NET_JOIN=host:port, NET_PASSWORD=... to keep strangers out (NET_LOSS=0..1, NET_LATENCY=ms, NET_JITTER=ms to
 // try bad networks), or from the Multiplayer panel.
 class Multiplayer {
 public:
@@ -96,6 +96,13 @@ private:
     voxel::Scene* m_scene = nullptr;               // for callbacks that need it
     char m_joinAddress[64] = "127.0.0.1:27015";
     int m_hostPort = 27015;
+    // Host: blasts each player may still ask for (a few a second, so nobody can flood the others).
+    struct BlastBudget {
+        float tokens = 8.0f;
+        double time = 0.0;
+    };
+    static constexpr float kBlastsPerSecond = 4.0f, kBlastBurst = 8.0f;
+    std::unordered_map<voxel::net::PeerId, BlastBudget> m_blastBudget;
 };
 
 } // namespace game

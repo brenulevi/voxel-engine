@@ -21,6 +21,7 @@ add_library(voxel_engine STATIC
     src/physics/PhysicsWorld.cpp
     src/net/Socket.cpp
     src/net/NetSession.cpp
+    src/net/Crypto.cpp
     src/io/VoxFile.cpp
     src/ui/StrokeFont.cpp
     src/ui/VectorCanvas.cpp
@@ -32,6 +33,10 @@ target_link_libraries(voxel_engine PUBLIC glad glfw glm::glm imgui Jolt)
 if(WIN32)
     target_link_libraries(voxel_engine PUBLIC ws2_32)
 endif()
+# Multiplayer encryption (X25519, ChaCha20-Poly1305) uses OpenSSL's libcrypto: on Linux the
+# libssl-dev package, on Windows e.g. vcpkg's openssl (set OPENSSL_ROOT_DIR if it isn't found).
+find_package(OpenSSL 1.1.1 REQUIRED COMPONENTS Crypto)
+target_link_libraries(voxel_engine PRIVATE OpenSSL::Crypto)
 target_compile_definitions(voxel_engine PUBLIC
     GLFW_INCLUDE_NONE
     VOXEL_ENGINE_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"

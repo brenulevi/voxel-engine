@@ -5,6 +5,7 @@
 #include "voxel/world/Scene.h"
 #include <imgui.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
@@ -33,12 +34,14 @@ void Multiplayer::readEnv() {
     if (const char* v = std::getenv("NET_LOSS")) m_net.settings.simulatedLoss = float(std::atof(v));
     if (const char* v = std::getenv("NET_LATENCY")) m_net.settings.simulatedLatency = float(std::atof(v)) / 1000.0f;
     if (const char* v = std::getenv("NET_JITTER")) m_net.settings.simulatedJitter = float(std::atof(v)) / 1000.0f;
+    if (const char* v = std::getenv("NET_PASSWORD")) m_net.settings.password = v;
     if (const char* v = std::getenv("NET_HOST")) host(uint16_t(std::atoi(v)));
     else if (const char* j = std::getenv("NET_JOIN")) join(j);
 }
 
 bool Multiplayer::host(uint16_t port) {
     m_blasts.clear();
+    m_blastBudget.clear();
     m_hostPort = port;
     return m_net.host(port);
 }
@@ -169,11 +172,21 @@ void Multiplayer::onMessage(PeerId from, uint8_t type, ByteReader& r) {
     if (type == kBlastRequest && m_net.isHost()) {
         Blast b;
         b.at = r.vec3();
-        b.radius = std::clamp(r.f32(), 0.1f, 20.0f); // the host's rules: no 1 km blasts
+        b.radius = std::clamp(r.f32(), 0.1f, 20.0f); // no 1 km blasts
         b.strength = std::clamp(r.f32(), 0.0f, 5.0f);
         b.appliedByOwner = r.u8() != 0;
         b.by = from;
-        if (r.ok()) hostBlast(b);
+        // The host's rules: real numbers, near the world, and at most a few blasts a second each.
+        if (!r.ok() || !std::isfinite(b.at.x) || !std::isfinite(b.at.y) || !std::isfinite(b.at.z) ||
+            glm::any(glm::greaterThan(glm::abs(b.at), glm::vec3(1e6f))) || !std::isfinite(b.radius) || !std::isfinite(b.strength))
+            return;
+        auto& budget = m_blastBudget[from];
+        const double now = m_net.time();
+        budget.tokens = std::min(kBlastBurst, budget.tokens + float(now - budget.time) * kBlastsPerSecond);
+        budget.time = now;
+        if (budget.tokens < 1.0f) return;
+        budget.tokens -= 1.0f;
+        hostBlast(b);
     } else if (type == kBlast) {
         Blast b;
         b.at = r.vec3();
@@ -205,7 +218,19 @@ void Multiplayer::ui(voxel::Scene& scene) {
     if (!ImGui::CollapsingHeader("Multiplayer")) return;
     const NetState s = m_net.state();
     if (s == NetState::Offline || s == NetState::Failed) {
-        if (s == NetState::Failed) ImGui::TextColored({1.0f, 0.4f, 0.3f, 1.0f}, "Couldn't connect");
+        if (s == NetState::Failed) {
+            const NetFailure f = m_net.failure();
+            ImGui::TextColored({1.0f, 0.4f, 0.3f, 1.0f}, "%s",
+                               f == NetFailure::WrongPassword ? "Wrong password"
+                               : f == NetFailure::Full       ? "The game is full"
+                               : f == NetFailure::Socket     ? "Couldn't open the port"
+                                                             : "No answer from the host");
+        }
+        static char password[64] = "";
+        if (password[0] == 0 && !m_net.settings.password.empty())
+            std::snprintf(password, sizeof(password), "%s", m_net.settings.password.c_str());
+        if (ImGui::InputText("Password", password, sizeof(password), ImGuiInputTextFlags_Password))
+            m_net.settings.password = password;
         ImGui::InputInt("Port", &m_hostPort);
         if (ImGui::Button("Host")) host(uint16_t(std::clamp(m_hostPort, 1, 65535)));
         ImGui::InputText("Address", m_joinAddress, sizeof(m_joinAddress));

@@ -1,8 +1,10 @@
 #include "voxel/net/NetSession.h"
+#include "Crypto.h"
 #include "voxel/core/Log.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <random>
@@ -11,12 +13,29 @@
 namespace voxel::net {
 
 namespace {
-// Packet types.
-enum : uint8_t { kConnectRequest = 1, kConnectAccept = 2, kConnectDeny = 3, kData = 4, kDisconnect = 5 };
+// Packet types. Every packet starts with the protocol id and the type.
+//   ConnectRequest  (client, padded to kHandshakeSize): version, nonce, client public key
+//   Challenge       (host, no state kept): nonce, host public key, token (an HMAC of the client's
+//                   address, nonce, key and the time, so only who got it at that address can use it)
+//   ConnectResponse (client): nonce, client key, token, counter 0 + a sealed proof (keys match:
+//                   same password)
+//   ConnectAccept   (host): nonce, counter 0 + sealed {peer id, host time}
+//   ConnectDeny     (host): nonce, reason
+//   Data/Disconnect (both): connection id (the nonce), counter + sealed {...}. The counter is the
+//                   AEAD nonce, never reused; the receiver rejects repeats (replays).
+enum : uint8_t { kConnectRequest = 1, kConnectAccept = 2, kConnectDeny = 3, kData = 4, kDisconnect = 5,
+                 kChallenge = 6, kConnectResponse = 7 };
+enum : uint8_t { kDenyFull = 1, kDenyPassword = 2 };
+constexpr uint8_t kVersion = 1;
+constexpr size_t kHandshakeSize = 256;     // requests are bigger than any answer: no amplification
+constexpr size_t kSealedHeader = 4 + 1 + 8 + 8; // protocol, type, connection id, counter
+constexpr double kTokenPeriod = 10.0;     // s: a handshake token is good for 10-20 s
+const uint8_t kJoinProof[] = {'v', 'x', 'n', 'e', 't', '-', 'j', 'o', 'i', 'n'};
 // Message kinds inside data packets (low 7 bits; bit 7 = reliable, followed by a u16 reliable id).
 enum : uint8_t { kGame = 1, kSpawn = 2, kDespawn = 3, kState = 4, kPing = 5, kPong = 6, kPeer = 7 };
 constexpr uint8_t kReliableBit = 0x80;
 constexpr size_t kMaxPacket = 1200; // stays under typical MTUs, no IP fragmentation
+constexpr size_t kMaxPlain = kMaxPacket - kSealedHeader - crypto::kTagSize;
 constexpr int kSentHistory = 256;
 
 bool seqNewer(uint16_t a, uint16_t b) { return int16_t(uint16_t(a - b)) > 0; }
@@ -46,7 +65,13 @@ struct Entity {
 struct Conn {
     Address addr;
     PeerId peer = kNoPeer;
-    uint64_t salt = 0;
+    uint64_t id = 0; // the client's handshake nonce
+    crypto::Key sendKey{}, recvKey{};
+    uint64_t sendCounter = 1;            // 0 went with the handshake
+    uint64_t recvHighest = 0, recvSeen = 1; // replay window: bit i = highest - i arrived
+    float tokens = 0.0f;                 // incoming packet budget
+    double tokenTime = 0.0;
+
     double lastRecv = 0.0, lastSend = -1e9;
     // Packet acks.
     uint16_t nextSeq = 1; // ack 0 with no bits means "nothing received yet"
@@ -88,9 +113,17 @@ struct NetSession::Impl {
     double clockOffset = 0.0; // client: host time - local time
     struct ClockSample { double offset; float rtt; };
     std::deque<ClockSample> clockSamples;
-    double lastPing = -1e9, connectStarted = 0.0, lastRequest = -1e9;
+    double lastPing = -1e9, connectStarted = 0.0, lastRequest = -1e9, firstRequest = -1.0;
     Address hostAddr;
-    uint64_t salt = 0;
+    // Handshake. Host: its key pair and the secret its tokens are made with. Client: its key pair,
+    // nonce, and once the host answered, its token and the session keys.
+    crypto::KeyPair keys;
+    crypto::Key tokenSecret{}, passwordKey{};
+    uint64_t nonce = 0;
+    bool challenged = false;
+    crypto::Key hostPub{}, token{}, c2h{}, h2c{};
+    float handshakeTokens = 0.0f;
+    double handshakeTokenTime = 0.0;
     std::vector<Conn> conns; // host: one per client; client: just the host
     std::vector<PeerId> remotePeers;
     std::map<EntityId, Entity> entities;
@@ -111,17 +144,28 @@ struct NetSession::Impl {
         return nullptr;
     }
     float rand01() { return float(double(rng() >> 11) * (1.0 / 9007199254740992.0)); }
+    Conn* conn(const Address& a, uint64_t id) {
+        Conn* c = conn(a);
+        return c && c->id == id ? c : nullptr;
+    }
 
     // Sends a packet, through the simulated loss and delay if the settings ask for them.
     void rawSend(const NetSettings& st, UdpSocket& sock, const Address& to, std::vector<uint8_t> bytes) {
         stats.bytesSent += bytes.size();
         ++stats.packetsSent;
+        if (st.packetTap) st.packetTap(to, bytes);
         if (st.simulatedLoss > 0.0f && rand01() < st.simulatedLoss) return;
+        if (st.simulatedCorruption > 0.0f && rand01() < st.simulatedCorruption && !bytes.empty())
+            bytes[rng() % bytes.size()] ^= uint8_t(1u << (rng() % 8));
+        if (st.simulatedDuplicate > 0.0f && rand01() < st.simulatedDuplicate)
+            later(now + st.simulatedLatency + 0.05 + st.simulatedJitter * rand01(), to, bytes);
         if (st.simulatedLatency <= 0.0f && st.simulatedJitter <= 0.0f) {
             sock.send(to, bytes.data(), bytes.size());
             return;
         }
-        const double at = now + st.simulatedLatency + st.simulatedJitter * rand01();
+        later(now + st.simulatedLatency + st.simulatedJitter * rand01(), to, std::move(bytes));
+    }
+    void later(double at, const Address& to, std::vector<uint8_t> bytes) {
         // Sorted by delivery time (jitter may reorder packets, like a real network).
         auto it = std::upper_bound(delayed.begin(), delayed.end(), at, [](double t, const Delayed& d) { return t < d.at; });
         delayed.insert(it, Delayed{at, to, std::move(bytes)});
@@ -131,6 +175,69 @@ struct NetSession::Impl {
 // --- Helpers ---------------------------------------------------------------------------
 
 static Message makeMessage(uint8_t kind, const ByteWriter& w) { return {kind, w.data}; }
+
+// Token bucket: true if there is budget for one more (rate per second, burst = rate / 2 + 1).
+static bool spend(float& tokens, double& last, double now, float rate) {
+    tokens = std::min(rate * 0.5f + 1.0f, tokens + float(std::max(0.0, now - last)) * rate);
+    last = now;
+    if (tokens < 1.0f) return false;
+    tokens -= 1.0f;
+    return true;
+}
+
+static bool finite(const glm::vec3& v, float limit) {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) && std::abs(v.x) < limit &&
+           std::abs(v.y) < limit && std::abs(v.z) < limit;
+}
+
+static std::span<const uint8_t> keySpan(const crypto::Key& k) { return {k.data(), k.size()}; }
+
+// The two session keys (client to host, host to client) from the key exchange and the password.
+static bool sessionKeys(const crypto::Key& priv, const crypto::Key& peerPub, const crypto::Key& clientPub,
+                        const crypto::Key& hostPub, uint64_t nonce, uint32_t protocolId, const crypto::Key& passwordKey,
+                        crypto::Key& c2h, crypto::Key& h2c) {
+    crypto::Key shared;
+    if (!crypto::x25519(priv, peerPub, shared)) return false;
+    ByteWriter info;
+    info.bytes(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>("vxnet1 keys"), 11));
+    info.u32(protocolId);
+    info.bytes(keySpan(clientPub));
+    info.bytes(keySpan(hostPub));
+    info.u64(nonce);
+    uint8_t out[64];
+    crypto::hkdf(keySpan(shared), keySpan(passwordKey), info.data, out);
+    std::memcpy(c2h.data(), out, 32);
+    std::memcpy(h2c.data(), out + 32, 32);
+    return true;
+}
+
+static std::vector<uint8_t> sealPacket(uint32_t protocolId, uint8_t type, uint64_t connId, const crypto::Key& key,
+                                       uint64_t counter, std::span<const uint8_t> plain) {
+    ByteWriter w;
+    w.u32(protocolId);
+    w.u8(type);
+    w.u64(connId);
+    w.u64(counter);
+    std::vector<uint8_t> out = std::move(w.data);
+    std::vector<uint8_t> aad(out);
+    crypto::seal(key, counter, aad, plain, out);
+    return out;
+}
+
+// Opens a sealed packet from c (header already read: type, id, counter), checking for replays.
+static bool openPacket(Conn& c, std::span<const uint8_t> packet, uint64_t counter, std::vector<uint8_t>& plain) {
+    if (counter + 64 <= c.recvHighest) return false; // too old to tell
+    if (counter <= c.recvHighest && (c.recvSeen >> (c.recvHighest - counter)) & 1) return false; // seen
+    if (!crypto::open(c.recvKey, counter, packet.first(kSealedHeader), packet.subspan(kSealedHeader), plain)) return false;
+    if (counter > c.recvHighest) {
+        const uint64_t d = counter - c.recvHighest;
+        c.recvSeen = d >= 64 ? 1 : (c.recvSeen << d) | 1;
+        c.recvHighest = counter;
+    } else {
+        c.recvSeen |= uint64_t(1) << (c.recvHighest - counter);
+    }
+    return true;
+}
 
 static void queue(Conn& c, Message msg, bool reliable) {
     if (reliable) c.outbox.push_back({c.nextReliableOut++, std::move(msg), -1.0, false});
@@ -178,8 +285,17 @@ NetSession::~NetSession() { disconnect(); }
 
 bool NetSession::host(uint16_t port) {
     disconnect();
+    m_failure = NetFailure::None;
+    m->keys = crypto::generateKeyPair();
+    m->passwordKey = crypto::passwordKey(settings.password, settings.protocolId);
+    if (!crypto::randomBytes(m->tokenSecret.data(), m->tokenSecret.size())) {
+        m_state = NetState::Failed;
+        m_failure = NetFailure::Crypto;
+        return false;
+    }
     if (!m_socket.open(port)) {
         m_state = NetState::Failed;
+        m_failure = NetFailure::Socket;
         return false;
     }
     m_state = NetState::Hosting;
@@ -190,13 +306,23 @@ bool NetSession::host(uint16_t port) {
 
 bool NetSession::join(const Address& hostAddr) {
     disconnect();
+    m_failure = NetFailure::None;
+    m->keys = crypto::generateKeyPair();
+    m->passwordKey = crypto::passwordKey(settings.password, settings.protocolId);
+    m->challenged = false;
+    if (!crypto::randomBytes(&m->nonce, sizeof(m->nonce))) {
+        m_state = NetState::Failed;
+        m_failure = NetFailure::Crypto;
+        return false;
+    }
+    m->nonce |= 1;
     if (!m_socket.open(0)) {
         m_state = NetState::Failed;
+        m_failure = NetFailure::Socket;
         return false;
     }
     m_state = NetState::Connecting;
     m->hostAddr = hostAddr;
-    m->salt = m->rng() | 1;
     m->connectStarted = -1.0; // set by the first update (its clock)
     m->lastRequest = -1e9;
     log::info("net: joining ", hostAddr.toString());
@@ -205,13 +331,11 @@ bool NetSession::join(const Address& hostAddr) {
 
 void NetSession::disconnect() {
     if (m_state == NetState::Offline) return;
-    for (Conn& c : m->conns) {
-        ByteWriter w;
-        w.u32(settings.protocolId);
-        w.u8(kDisconnect);
-        w.u64(c.salt);
-        for (int i = 0; i < 3; ++i) m_socket.send(c.addr, w.data.data(), w.size()); // no simulated loss: best effort
-    }
+    for (Conn& c : m->conns)
+        for (int i = 0; i < 3; ++i) { // no simulated loss: best effort
+            const auto bytes = sealPacket(settings.protocolId, kDisconnect, c.id, c.sendKey, c.sendCounter++, {});
+            m_socket.send(c.addr, bytes.data(), bytes.size());
+        }
     const bool wasOnline = online();
     m->conns.clear();
     m->remotePeers.clear();
@@ -352,6 +476,221 @@ void pushSnap(Entity& e, Snap s) {
 }
 } // namespace
 
+// --- Handshake -------------------------------------------------------------------------
+
+// The token the host gives a newcomer: proves, when it comes back, that they got it at that address
+// (so it isn't faked) recently. Made from a secret, so the host keeps no state until it is used.
+static crypto::Key handshakeToken(const crypto::Key& secret, const Address& from, uint64_t nonce,
+                                  const crypto::Key& clientPub, uint64_t period) {
+    ByteWriter w;
+    w.u32(from.ip);
+    w.u16(from.port);
+    w.u64(nonce);
+    w.bytes(keySpan(clientPub));
+    w.u64(period);
+    return crypto::hmacSha256(keySpan(secret), w.data);
+}
+
+void NetSession::sendHandshake() {
+    Impl& I = *m;
+    ByteWriter w;
+    w.u32(settings.protocolId);
+    if (!I.challenged) {
+        w.u8(kConnectRequest);
+        w.u8(kVersion);
+        w.u64(I.nonce);
+        w.bytes(keySpan(I.keys.pub));
+        w.data.resize(kHandshakeSize, 0);
+        I.rawSend(settings, m_socket, I.hostAddr, std::move(w.data));
+        return;
+    }
+    w.u8(kConnectResponse);
+    w.u64(I.nonce);
+    w.bytes(keySpan(I.keys.pub));
+    w.bytes(keySpan(I.token));
+    w.u64(0); // counter
+    std::vector<uint8_t> out = w.data;
+    crypto::seal(I.c2h, 0, w.data, std::span<const uint8_t>(kJoinProof, sizeof(kJoinProof)), out);
+    I.rawSend(settings, m_socket, I.hostAddr, std::move(out));
+}
+
+bool NetSession::clientHandshake(uint8_t type, std::span<const uint8_t> packet) {
+    Impl& I = *m;
+    ByteReader r(packet);
+    r.u32();
+    r.u8();
+    if (type == kChallenge) {
+        if (r.u64() != I.nonce || I.challenged) return false;
+        auto hostPub = r.bytes(32), token = r.bytes(32);
+        if (!r.ok()) return false;
+        std::memcpy(I.hostPub.data(), hostPub.data(), 32);
+        std::memcpy(I.token.data(), token.data(), 32);
+        if (!sessionKeys(I.keys.priv, I.hostPub, I.keys.pub, I.hostPub, I.nonce, settings.protocolId, I.passwordKey, I.c2h, I.h2c))
+            return false;
+        I.challenged = true;
+        I.lastRequest = I.now;
+        sendHandshake(); // the response, at once
+        return true;
+    }
+    if (type == kConnectDeny) {
+        if (r.u64() != I.nonce) return false;
+        const uint8_t reason = r.u8();
+        if (!r.ok()) return false;
+        m_failure = reason == kDenyPassword ? NetFailure::WrongPassword : NetFailure::Full;
+        log::warn("net: the host said no (", reason == kDenyPassword ? "wrong password" : "full", ")");
+        m_state = NetState::Failed;
+        m_socket.close();
+        return true;
+    }
+    if (type != kConnectAccept || !I.challenged) return false;
+    const uint64_t nonce = r.u64(), counter = r.u64();
+    if (nonce != I.nonce || !r.ok() || counter > (uint64_t(1) << 40)) return false;
+    std::vector<uint8_t> plain;
+    if (!crypto::open(I.h2c, counter, packet.first(kSealedHeader), packet.subspan(kSealedHeader), plain)) return false;
+    ByteReader a(plain);
+    const PeerId id = a.u16();
+    const double hostTime = a.f64();
+    if (!a.ok() || !std::isfinite(hostTime) || id == kHostPeer || id >= kNoPeer) return false;
+    Conn c;
+    c.addr = I.hostAddr;
+    c.peer = kHostPeer;
+    c.id = I.nonce;
+    c.sendKey = I.c2h;
+    c.recvKey = I.h2c;
+    c.recvHighest = counter; // this accept's counter is used
+    c.lastRecv = I.now;
+    c.tokenTime = I.now;
+    const float rtt = float(I.now - I.lastRequest);
+    c.rtt = std::clamp(rtt, 0.001f, 1.0f);
+    I.clockOffset = hostTime + c.rtt * 0.5 - I.now;
+    I.conns.push_back(std::move(c));
+    I.remotePeers = {kHostPeer};
+    m_localPeer = id;
+    m_state = NetState::Connected;
+    log::info("net: joined as peer ", id);
+    if (onConnected) onConnected();
+    if (onPeerJoined) onPeerJoined(kHostPeer);
+    return true;
+}
+
+bool NetSession::hostHandshake(const Address& from, uint8_t type, std::span<const uint8_t> packet) {
+    Impl& I = *m;
+    ByteReader r(packet);
+    r.u32();
+    r.u8();
+    const uint64_t period = uint64_t(std::max(0.0, I.now) / kTokenPeriod);
+    if (type == kConnectRequest) {
+        // Cheap to answer (an HMAC), and the answer is smaller than the request; still rate limited.
+        if (packet.size() < kHandshakeSize) return false;
+        const uint8_t version = r.u8();
+        const uint64_t nonce = r.u64();
+        auto pub = r.bytes(32);
+        if (!r.ok() || version != kVersion) return false;
+        if (!spend(I.handshakeTokens, I.handshakeTokenTime, I.now, settings.maxHandshakesPerSecond * 10.0f)) return false;
+        crypto::Key clientPub;
+        std::memcpy(clientPub.data(), pub.data(), 32);
+        ByteWriter w;
+        w.u32(settings.protocolId);
+        w.u8(kChallenge);
+        w.u64(nonce);
+        w.bytes(keySpan(I.keys.pub));
+        w.bytes(keySpan(handshakeToken(I.tokenSecret, from, nonce, clientPub, period)));
+        I.rawSend(settings, m_socket, from, std::move(w.data));
+        return true;
+    }
+    // ConnectResponse.
+    const uint64_t nonce = r.u64();
+    auto pub = r.bytes(32), token = r.bytes(32);
+    const uint64_t counter = r.u64();
+    if (!r.ok() || counter != 0) return false;
+    // The accept: the client's id and the clock now. A new counter each time, so it's sealed anew.
+    auto sendAccept = [&](Conn& c) {
+        ByteWriter h;
+        h.u32(settings.protocolId);
+        h.u8(kConnectAccept);
+        h.u64(c.id);
+        const uint64_t counter = c.sendCounter++;
+        h.u64(counter);
+        ByteWriter a;
+        a.u16(c.peer);
+        a.f64(I.now);
+        std::vector<uint8_t> out = h.data;
+        crypto::seal(c.sendKey, counter, h.data, a.data, out);
+        I.rawSend(settings, m_socket, from, std::move(out));
+    };
+    if (Conn* c = I.conn(from)) { // already in (the accept was lost), or someone else at that address
+        if (c->id != nonce || !spend(c->tokens, c->tokenTime, I.now, settings.maxPacketsPerSecond)) return false;
+        sendAccept(*c);
+        return true;
+    }
+    crypto::Key clientPub;
+    std::memcpy(clientPub.data(), pub.data(), 32);
+    const crypto::Key now0 = handshakeToken(I.tokenSecret, from, nonce, clientPub, period);
+    const crypto::Key prev = handshakeToken(I.tokenSecret, from, nonce, clientPub, period - 1);
+    if (!crypto::equal(token.data(), now0.data(), 32) && !(period > 0 && crypto::equal(token.data(), prev.data(), 32)))
+        return false;
+    // The key exchange costs more: limited.
+    if (!spend(I.handshakeTokens, I.handshakeTokenTime, I.now, settings.maxHandshakesPerSecond)) return false;
+    auto deny = [&](uint8_t reason) {
+        ByteWriter w;
+        w.u32(settings.protocolId);
+        w.u8(kConnectDeny);
+        w.u64(nonce);
+        w.u8(reason);
+        I.rawSend(settings, m_socket, from, std::move(w.data));
+    };
+    crypto::Key c2h, h2c;
+    if (!sessionKeys(I.keys.priv, clientPub, clientPub, I.keys.pub, nonce, settings.protocolId, I.passwordKey, c2h, h2c))
+        return false;
+    std::vector<uint8_t> proof;
+    if (!crypto::open(c2h, 0, packet.first(4 + 1 + 8 + 32 + 32 + 8), packet.subspan(4 + 1 + 8 + 32 + 32 + 8), proof) ||
+        !crypto::equal(proof.data(), kJoinProof, std::min(proof.size(), sizeof(kJoinProof))) || proof.size() != sizeof(kJoinProof)) {
+        deny(kDenyPassword); // the keys differ: another password (or none)
+        log::info("net: ", from.toString(), " gave the wrong password");
+        return true;
+    }
+    if (int(I.conns.size()) + 1 >= settings.maxPeers) {
+        deny(kDenyFull);
+        return true;
+    }
+    PeerId id = 1;
+    while (I.conn(id)) ++id;
+    Conn c;
+    c.addr = from;
+    c.peer = id;
+    c.id = nonce;
+    c.sendKey = h2c;
+    c.recvKey = c2h;
+    c.sendCounter = 0;
+    c.recvHighest = 0; // counter 0 (the response) is used
+    c.lastRecv = I.now;
+    c.tokenTime = I.now;
+    // The newcomer learns who's here and what exists; the others learn about it.
+    for (PeerId p : I.remotePeers) {
+        ByteWriter w;
+        w.u16(p);
+        w.u8(1);
+        queue(c, makeMessage(kPeer, w), true);
+    }
+    for (auto& [eid, e] : I.entities) {
+        ByteWriter w;
+        w.u32(eid);
+        w.u16(e.kind);
+        w.bytes(e.spawnData);
+        queue(c, makeMessage(kSpawn, w), true);
+    }
+    ByteWriter joined;
+    joined.u16(id);
+    joined.u8(1);
+    for (Conn& o : I.conns) queue(o, makeMessage(kPeer, joined), true);
+    sendAccept(c);
+    I.conns.push_back(std::move(c));
+    I.remotePeers.push_back(id);
+    log::info("net: peer ", id, " joined from ", from.toString());
+    if (onPeerJoined) onPeerJoined(id);
+    return true;
+}
+
 void NetSession::update(double now) {
     Impl& I = *m;
     I.now = now;
@@ -362,15 +701,6 @@ void NetSession::update(double now) {
     }
     if (!m_socket.isOpen()) return;
 
-    auto sendControl = [&](const Address& to, uint8_t type, uint64_t salt, auto&& extra) {
-        ByteWriter w;
-        w.u32(settings.protocolId);
-        w.u8(type);
-        w.u64(salt);
-        extra(w);
-        I.rawSend(settings, m_socket, to, std::move(w.data));
-    };
-    auto noExtra = [](ByteWriter&) {};
 
     // Removes a client (host side): its entities go, everyone is told.
     auto dropClient = [&](size_t index, const char* why) {
@@ -438,6 +768,11 @@ void NetSession::update(double now) {
             const PeerId owner = ownerOf(id);
             if (isHost() && owner != c.peer) return;
             if (owner == m_localPeer || I.entities.count(id)) return;
+            if (isHost()) { // a peer can't fill the host's memory with entities
+                int owned = 0;
+                for (const auto& [eid, e] : I.entities) owned += e.owner == owner ? 1 : 0;
+                if (owned >= settings.maxEntitiesPerPeer) return;
+            }
             Entity& e = I.entities[id];
             e.owner = owner;
             e.kind = kind;
@@ -475,7 +810,10 @@ void NetSession::update(double now) {
             s.tr.angularVelocity = r.vec3();
             auto rest = r.rest();
             s.extra.assign(rest.begin(), rest.end());
-            if (!r.ok()) return;
+            // Nonsense (NaN, absurd values, far off the clock) is dropped, not passed on.
+            if (!r.ok() || !std::isfinite(s.t) || std::abs(s.t - time()) > 10.0 || !finite(s.tr.position, 1e7f) ||
+                !finite(s.tr.velocity, 1e5f) || !finite(s.tr.angularVelocity, 1e4f))
+                return;
             Entity& e = it->second;
             if (s.t > e.latest.t) { // newest: what the host relays
                 e.latest = s;
@@ -502,7 +840,7 @@ void NetSession::update(double now) {
             if (isHost()) return;
             const double sent = r.f64(), hostTime = r.f64();
             const float rtt = float(I.now - sent);
-            if (rtt < 0.0f || rtt > 5.0f) return;
+            if (!r.ok() || !std::isfinite(hostTime) || !(rtt >= 0.0f && rtt <= 5.0f)) return;
             c.rtt = c.rttValid ? c.rtt * 0.9f + rtt * 0.1f : rtt;
             c.rttValid = true;
             // The offset from the sample with the shortest round trip of the last few is the best.
@@ -533,96 +871,49 @@ void NetSession::update(double now) {
     };
 
     // Receive everything waiting.
+    std::vector<uint8_t> plain;
     for (;;) {
         Address from;
         const int n = m_socket.receive(from, I.recvBuf.data(), I.recvBuf.size());
         if (n < 0) break;
         I.stats.bytesReceived += uint64_t(n);
         ++I.stats.packetsReceived;
-        ByteReader r(I.recvBuf.data(), size_t(n));
-        if (r.u32() != settings.protocolId) continue;
+        const std::span<const uint8_t> packet(I.recvBuf.data(), size_t(n));
+        ByteReader r(packet);
+        const uint32_t proto = r.u32();
         const uint8_t type = r.u8();
-        const uint64_t salt = r.u64();
-        if (!r.ok()) continue;
-
-        if (isHost() && type == kConnectRequest) {
-            if (Conn* c = I.conn(from)) { // already in: the accept was lost
-                if (c->salt == salt)
-                    sendControl(from, kConnectAccept, salt, [&](ByteWriter& w) { w.u16(c->peer); w.f64(I.now); });
-                continue;
-            }
-            if (int(I.conns.size()) + 1 >= settings.maxPeers) {
-                sendControl(from, kConnectDeny, salt, noExtra);
-                continue;
-            }
-            PeerId id = 1;
-            while (I.conn(id)) ++id;
-            Conn c;
-            c.addr = from;
-            c.peer = id;
-            c.salt = salt;
-            c.lastRecv = now;
-            // The newcomer learns who's here and what exists; the others learn about it.
-            for (PeerId p : I.remotePeers) {
-                ByteWriter w;
-                w.u16(p);
-                w.u8(1);
-                queue(c, makeMessage(kPeer, w), true);
-            }
-            for (auto& [eid, e] : I.entities) {
-                ByteWriter w;
-                w.u32(eid);
-                w.u16(e.kind);
-                w.bytes(e.spawnData);
-                queue(c, makeMessage(kSpawn, w), true);
-            }
-            ByteWriter w;
-            w.u16(id);
-            w.u8(1);
-            for (Conn& o : I.conns) queue(o, makeMessage(kPeer, w), true);
-            I.conns.push_back(std::move(c));
-            I.remotePeers.push_back(id);
-            sendControl(from, kConnectAccept, salt, [&](ByteWriter& wr) { wr.u16(id); wr.f64(I.now); });
-            log::info("net: peer ", id, " joined from ", from.toString());
-            if (onPeerJoined) onPeerJoined(id);
-            continue;
-        }
-        if (m_state == NetState::Connecting && from == I.hostAddr && salt == I.salt) {
-            if (type == kConnectAccept) {
-                const PeerId id = r.u16();
-                const double hostTime = r.f64();
-                if (!r.ok()) continue;
-                Conn c;
-                c.addr = from;
-                c.peer = kHostPeer;
-                c.salt = salt;
-                c.lastRecv = now;
-                const float rtt = float(now - I.lastRequest);
-                c.rtt = std::clamp(rtt, 0.001f, 1.0f);
-                I.clockOffset = hostTime + c.rtt * 0.5 - now;
-                I.conns.push_back(std::move(c));
-                I.remotePeers = {kHostPeer};
-                m_localPeer = id;
-                m_state = NetState::Connected;
-                log::info("net: joined as peer ", id);
-                if (onConnected) onConnected();
-                if (onPeerJoined) onPeerJoined(kHostPeer);
-            } else if (type == kConnectDeny) {
-                log::warn("net: the host is full");
-                m_state = NetState::Failed;
-            }
+        if (!r.ok() || proto != settings.protocolId) {
+            ++I.stats.packetsRejected;
             continue;
         }
 
-        Conn* c = I.conn(from);
-        if (!c || c->salt != salt) continue;
+        if (isHost() && (type == kConnectRequest || type == kConnectResponse)) {
+            if (!hostHandshake(from, type, packet)) ++I.stats.packetsRejected;
+            continue;
+        }
+        if (m_state == NetState::Connecting) {
+            if (from != I.hostAddr || !clientHandshake(type, packet)) ++I.stats.packetsRejected;
+            continue;
+        }
+        if (type != kData && type != kDisconnect) {
+            ++I.stats.packetsRejected;
+            continue;
+        }
+
+        // Sealed: from a connection we know, within its rate, decrypts, not a replay.
+        const uint64_t connId = r.u64(), counter = r.u64();
+        Conn* c = r.ok() ? I.conn(from, connId) : nullptr;
+        if (!c || !spend(c->tokens, c->tokenTime, now, settings.maxPacketsPerSecond) || !openPacket(*c, packet, counter, plain)) {
+            ++I.stats.packetsRejected;
+            continue;
+        }
         if (type == kDisconnect) {
             if (isHost()) dropClient(size_t(c - I.conns.data()), "left");
             else lostHost("the host left");
             if (!m_socket.isOpen()) return;
             continue;
         }
-        if (type != kData) continue;
+        r = ByteReader(plain);
         const uint16_t seq = r.u16(), ack = r.u16();
         const uint32_t ackBits = r.u32();
         if (!r.ok()) continue;
@@ -691,6 +982,13 @@ void NetSession::update(double now) {
                 }
                 if (!c) break;
             } else if (seqNewer(rid, c->nextReliableIn)) {
+                // Ahead of the next one: kept until its turn, within the limit.
+                if (int(uint16_t(rid - c->nextReliableIn)) >= settings.maxPendingReliable ||
+                    int(c->inbox.size()) >= settings.maxPendingReliable) {
+                    if (isHost()) dropClient(size_t(c - I.conns.data()), "too many messages");
+                    else lostHost("too many messages");
+                    break;
+                }
                 c->inbox.emplace(rid, std::move(msg));
             } // else: already delivered
             c = I.conn(peer);
@@ -705,22 +1003,25 @@ void NetSession::update(double now) {
         if (now - I.connectStarted > settings.connectTimeout) {
             log::warn("net: no answer from ", I.hostAddr.toString());
             m_state = NetState::Failed;
+            m_failure = NetFailure::NoAnswer;
             m_socket.close();
             return;
         }
         if (now - I.lastRequest > 0.25) {
             I.lastRequest = now;
-            sendControl(I.hostAddr, kConnectRequest, I.salt, noExtra);
+            if (I.firstRequest < 0.0) I.firstRequest = now;
+            sendHandshake();
         }
         return;
     }
 
-    // Timeouts.
+    // Timeouts, and peers that don't take what we send (their queue would grow without end).
     for (size_t i = I.conns.size(); i-- > 0;)
-        if (now - I.conns[i].lastRecv > settings.timeout) {
-            if (isHost()) dropClient(i, "timed out");
+        if (now - I.conns[i].lastRecv > settings.timeout || int(I.conns[i].outbox.size()) > settings.maxPendingReliable) {
+            const char* why = now - I.conns[i].lastRecv > settings.timeout ? "timed out" : "not keeping up";
+            if (isHost()) dropClient(i, why);
             else {
-                lostHost("timed out");
+                lostHost(why);
                 return;
             }
         }
@@ -754,10 +1055,7 @@ void NetSession::update(double now) {
         const float resend = std::max(0.05f, c.rtt * 1.5f);
         size_t nextUnreliable = 0;
         for (int packet = 0; packet < 4; ++packet) {
-            ByteWriter w;
-            w.u32(settings.protocolId);
-            w.u8(kData);
-            w.u64(c.salt);
+            ByteWriter w; // the plaintext, sealed at the end
             const uint16_t seq = c.nextSeq++;
             w.u16(seq);
             w.u16(c.remoteSeq);
@@ -770,7 +1068,7 @@ void NetSession::update(double now) {
             bool more = false;
             for (auto& o : c.outbox) {
                 if (o.acked || (o.lastSent >= 0.0 && now - o.lastSent < resend)) continue;
-                if (w.size() + 5 + o.msg.payload.size() > kMaxPacket) { more = true; break; }
+                if (w.size() + 5 + o.msg.payload.size() > kMaxPlain) { more = true; break; }
                 w.u8(o.msg.kind | kReliableBit);
                 w.u16(o.id);
                 w.u16(uint16_t(o.msg.payload.size()));
@@ -780,12 +1078,12 @@ void NetSession::update(double now) {
             }
             for (; nextUnreliable < c.unreliable.size(); ++nextUnreliable) {
                 const Message& u = c.unreliable[nextUnreliable];
-                if (w.size() + 3 + u.payload.size() > kMaxPacket) { more = true; break; }
+                if (w.size() + 3 + u.payload.size() > kMaxPlain) { more = true; break; }
                 w.u8(u.kind);
                 w.u16(uint16_t(u.payload.size()));
                 w.bytes(u.payload);
             }
-            I.rawSend(settings, m_socket, c.addr, std::move(w.data));
+            I.rawSend(settings, m_socket, c.addr, sealPacket(settings.protocolId, kData, c.id, c.sendKey, c.sendCounter++, w.data));
             if (!more) break;
         }
         c.unreliable.clear(); // what didn't fit is stale by the next packet
