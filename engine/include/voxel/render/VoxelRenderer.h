@@ -12,6 +12,7 @@ namespace voxel {
 
 class VoxelObject;
 class Terrain;
+class ParticleSystem;
 class Camera;
 class GpuVolume;
 
@@ -109,7 +110,27 @@ struct VoxelRenderSettings {
     // New voxel volumes uploaded per frame: at most this many ms of CPU (0 = all at once). At least
     // one goes up every frame; edits to volumes already on the GPU are never held back.
     float uploadBudgetMs = 2.0f;
+
+    // Voxel waves on see-through water (Material::Water). The surface of each water column moves
+    // down and back up in whole voxels, so waves stay blocky like everything else: the stored
+    // water level is the crest, troughs go down to 2 * amplitude below it. How much a water voxel
+    // takes part is its palette color's alpha (255 = full waves, 0 = calm), so a game can give its
+    // sea big waves and its ponds none. Far, opaque water (WaterSurface) stays flat.
+    struct Waves {
+        bool enabled = true;
+        float amplitude = 0.4f;   // m, half the crest-to-trough height
+        float wavelength = 14.0f; // m, of the longest of the four wave trains
+        float speed = 1.0f;       // 1 = deep-water speed for each wavelength
+        glm::vec2 direction{1.0f, 0.3f}; // where the waves travel (x, z)
+        float foam = 0.6f;        // white voxels on the crests, 0 = none
+        float time = 0.0f;        // s; the game advances it
+    } waves;
 };
+
+// The wave height the renderer draws at world (x, z): -1 trough .. 1 crest (same formula as the
+// shaders). A water voxel of strength k (palette alpha / 255) has its surface at
+// storedLevel - amplitude * k * (1 - waveHeight). For spray on crests, floating things, etc.
+float waveHeight(const VoxelRenderSettings::Waves& waves, glm::vec2 xz);
 
 // A point light. Lights from Light-material voxels are added automatically by the renderer.
 struct PointLight {
@@ -122,6 +143,7 @@ struct PointLight {
 
 struct VoxelRenderStats {
     int objectsDrawn = 0;
+    int particlesDrawn = 0;
     int lights = 0;         // point lights used this frame (yours + emissive voxels)
     int shadowedLights = 0;
     int terrainLodDrawn = 0; // far terrain voxel tiles in the draw list
@@ -188,6 +210,8 @@ public:
     // Draw this terrain's far voxel tiles too (nullptr = none). Its near tiles are ordinary
     // objects and come in through `objects`. The renderer doesn't own the terrain.
     void setTerrain(const Terrain* terrain) { m_terrain = terrain; }
+    // Voxel particles drawn with the scene (lit, shadowed, under the water and glass). Null = none.
+    void setParticles(const ParticleSystem* particles) { m_particles = particles; }
 
     // Builds the CPU side of the object's first upload (occupancy bricks, emissive clusters) now,
     // on the calling thread (any thread: no GL calls), so render() only has to copy it to the GPU.
@@ -225,6 +249,7 @@ private:
                        const VoxelRenderSettings& settings, float alpha);
     void setLightingUniforms(Shader& s, const VoxelRenderSettings& settings, const Camera& camera);
     void setTerrainFadeUniforms(Shader& s) const;
+    void renderParticles(const VoxelRenderSettings& s, const Camera& camera, const glm::mat4& viewProj);
     void renderGlass(std::span<const std::unique_ptr<VoxelObject>> objects, const glm::mat4& viewProj,
                      const VoxelRenderSettings& settings, const Camera& camera, float alpha);
     void updateTileMask(const Camera& camera);
@@ -319,6 +344,10 @@ private:
 
     // Terrain: far tiles are drawn with the scene; the mask marks loaded near tiles.
     const Terrain* m_terrain = nullptr;
+    const ParticleSystem* m_particles = nullptr;
+    Shader m_particleShader;
+    unsigned m_particleBuffer = 0;
+    size_t m_particleCapacity = 0; // particles m_particleBuffer holds
     std::vector<VoxelObject*> m_drawList;
     unsigned m_tileMask = 0;
     glm::ivec2 m_maskOrigin{0};

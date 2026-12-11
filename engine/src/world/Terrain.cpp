@@ -96,8 +96,9 @@ VoxelObject TerrainGenerator::generateTile(glm::ivec2 tile) const {
                 const uint8_t v = y == 0 ? style.bedrock() : column[size_t(depth)];
                 voxels[size_t(i) + size_t(T) * (size_t(y) + size_t(dims.y) * size_t(k))] = v;
             }
+            const uint8_t wv = waterTop[c] - base > rows ? style.water(col) : 0;
             for (int y = rows; y < waterTop[c] - base; ++y) {
-                voxels[size_t(i) + size_t(T) * (size_t(y) + size_t(dims.y) * size_t(k))] = waterVoxel;
+                voxels[size_t(i) + size_t(T) * (size_t(y) + size_t(dims.y) * size_t(k))] = wv;
                 anyWater = true;
                 waterRows = std::max(waterRows, y + 1);
             }
@@ -194,7 +195,7 @@ VoxelObject TerrainGenerator::generateLod(int lodLevel, glm::ivec2 coord, const 
                 for (int y = 0; y < rows; ++y) voxels[at(i, y, j)] = column[size_t(rows - 1 - y)];
                 if (waterTop[c] - base <= rows) continue;
                 // Far enough away, water is drawn opaque (the style's far water voxel): no see-through pass.
-                const uint8_t wv = opaqueWater ? style.farWater(col) : waterVoxel;
+                const uint8_t wv = opaqueWater ? style.farWater(col) : style.water(col);
                 for (int y = rows; y < waterTop[c] - base; ++y) voxels[at(i, y, j)] = wv;
                 anyWater = anyWater || palette.materials[wv] == Material::Water;
                 waterRows = std::max(waterRows, waterTop[c] - base);
@@ -606,8 +607,18 @@ void Terrain::selectLod(int level, glm::ivec2 coord, glm::vec2 focus, float alti
 }
 
 void Terrain::refillWater(VoxelObject& o) {
-    const uint8_t water = m_map->style().water();
+    uint8_t water = m_map->style().water();
     if (!water || !m_map->hasWater()) return;
+    // Refill with the water the column already has (the style may use several water entries:
+    // sea with waves, calm ponds), else the style's default.
+    const Palette& pal = o.palette();
+    auto columnWater = [&](int x, int z, uint8_t fallback) {
+        for (int y = o.dims().y - 1; y > 0; --y) {
+            const uint8_t v = o.get({x, y, z});
+            if (v && pal.materials[v] == Material::Water) return v;
+        }
+        return fallback;
+    };
     const float vs = o.voxelSize();
     const glm::ivec3 d = o.dims();
     const glm::vec3 lo = o.position - o.worldSize() * 0.5f;
@@ -617,9 +628,11 @@ void Terrain::refillWater(VoxelObject& o) {
         for (int x = 0; x < d.x; ++x) {
             const float level = m_map->waterLevel(lo.x + (float(x) + 0.5f) * vs, lo.z + (float(z) + 0.5f) * vs);
             const int top = std::min(int(std::floor(level / vs)) - base, d.y);
+            if (top <= 1) continue;
+            const uint8_t w = water = columnWater(x, z, water);
             for (int y = 1; y < top; ++y) // row 0 is bedrock
                 if (o.get({x, y, z}) == 0) {
-                    o.set({x, y, z}, water);
+                    o.set({x, y, z}, w);
                     o.mayHaveGlass = true;
                     if (o.glassTop >= 0) o.glassTop = std::max(o.glassTop, y + 1);
                 }

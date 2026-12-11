@@ -150,7 +150,7 @@ std::optional<VoxelHit> VoxelObject::raycast(glm::vec3 originW, glm::vec3 dirW, 
     return std::nullopt;
 }
 
-int VoxelObject::carveSphere(glm::vec3 worldCenter, float radius, float strength) {
+int VoxelObject::carveSphere(glm::vec3 worldCenter, float radius, float strength, std::vector<RemovedVoxel>* removedOut) {
     const glm::vec3 c = glm::vec3(worldToLocal() * glm::vec4(worldCenter, 1.0f));
     // Per palette entry: squared break radius in voxels (0 = can't break).
     std::array<float, 256> breakR2{};
@@ -172,6 +172,7 @@ int VoxelObject::carveSphere(glm::vec3 worldCenter, float radius, float strength
                 glm::vec3 d = glm::vec3(x, y, z) + 0.5f - c;
                 uint8_t& v = m_voxels[index({x, y, z})];
                 if (v != 0 && glm::dot(d, d) <= breakR2[v]) {
+                    if (removedOut) removedOut->push_back({{x, y, z}, v});
                     v = 0;
                     ++removed;
                 }

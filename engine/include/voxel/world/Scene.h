@@ -1,6 +1,7 @@
 #pragma once
 #include "voxel/physics/PhysicsWorld.h"
 #include "voxel/world/VoxelObject.h"
+#include "voxel/world/Particles.h"
 #include <memory>
 #include <optional>
 #include <vector>
@@ -13,7 +14,11 @@ struct SceneHit {
 };
 
 struct DestructionSettings {
-    int minDebrisVoxels = 8;          // loose islands smaller than this vanish as dust
+    int minDebrisVoxels = 8;          // loose islands smaller than this vanish as dust (particles, with Scene::particles)
+    // With Scene::particles set: blasts throw out voxel particles in the colors of what broke.
+    int debrisParticles = 1200;       // most particles per blast (one per removed voxel up to this)
+    float debrisSpeed = 9.0f;         // m/s outward at the blast's edge, more near its center
+    int dustParticles = 400;          // most particles from loose islands too small to keep
     float explosionImpulse = 12.0f;   // N*s per kg at the center, falls off to 15% at 2x radius
 };
 
@@ -62,6 +67,8 @@ public:
     const std::vector<std::unique_ptr<VoxelObject>>& objects() const { return m_objects; }
     PhysicsWorld& physics() { return m_physics; }
     DestructionSettings destruction;
+    // Optional: where blasts throw their voxel debris (owned by the game, drawn by the renderer).
+    ParticleSystem* particles = nullptr;
     const SceneStats& stats() const { return m_stats; }
 
 private:
@@ -73,6 +80,8 @@ private:
     };
     void splitIslands(size_t index, std::vector<Piece>& spawned);
     void removeAt(size_t index);
+    void emitDebris(const VoxelObject& o, const std::vector<VoxelObject::RemovedVoxel>& gone, glm::vec3 center, float radius);
+    int m_dustThisSplit = 0;
     VoxelObject& add(VoxelObject&& object, BodyType type, glm::vec3 lin, glm::vec3 ang, const VoxelShapeRef& shape);
 
     PhysicsWorld m_physics;

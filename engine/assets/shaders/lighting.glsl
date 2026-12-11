@@ -148,3 +148,19 @@ vec3 pointLighting(vec3 p, vec3 n, vec3 v, vec3 diffuse, vec3 f0, float shinines
     }
     return sum;
 }
+
+// --- Voxel water waves (VoxelRenderSettings::Waves) ------------------------------------------
+uniform vec4 uWaves;   // amplitude (m), longest wavelength (m), speed scale, foam
+uniform vec2 uWaveDir; // unit, direction of travel (x, z)
+uniform float uWaveTime;
+
+// Wave height at world (x, z), -1 (trough) .. 1 crest: four wave trains of falling length spread
+// around the main direction, each at its deep-water speed (the renderer works out per frame each
+// train's direction times wavenumber, uWaveK, and its phase, uWavePhase). Crests are sharpened.
+uniform vec2 uWaveK[4];
+uniform vec4 uWavePhase;
+float waveHeight(vec2 p) {
+    vec4 a = vec4(dot(uWaveK[0], p), dot(uWaveK[1], p), dot(uWaveK[2], p), dot(uWaveK[3], p)) - uWavePhase;
+    float h = dot(vec4(1.0, 0.6, 0.38, 0.22) / 2.2, sin(a));
+    return 1.0 - 2.0 * pow(0.5 - 0.5 * h, 1.4); // narrower crests, wider troughs
+}

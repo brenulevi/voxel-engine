@@ -16,6 +16,7 @@ add_library(voxel_engine STATIC
     src/world/Noise.cpp
     src/world/TerrainMap.cpp
     src/world/Terrain.cpp
+    src/world/Particles.cpp
     src/physics/PhysicsWorld.cpp
     src/io/VoxFile.cpp
     src/ui/StrokeFont.cpp

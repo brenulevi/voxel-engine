@@ -60,19 +60,21 @@ public:
 
     // Palette indices.
     enum : uint8_t { Grass = 1, Dirt, Stone, Sand, Snow, Bedrock, GrassDark, Asphalt, Marking, Water, Mud,
-                     DeepFloor, FarWaterShallow, FarWaterMid, FarWaterDeep };
+                     DeepFloor, FarWaterShallow, FarWaterMid, FarWaterDeep, CalmWater };
 
     voxel::Palette palette() const override;
     void fillColumn(const voxel::TerrainColumn& column, uint8_t* out, int depth) const override;
     uint8_t bedrock() const override { return Bedrock; }
     uint8_t fill() const override { return Stone; }
     uint8_t water() const override { return Water; }
+    // Sea water gets full waves; lakes and rivers (surface above sea level) CalmWater, small ripples.
+    uint8_t water(const voxel::TerrainColumn& c) const override;
     uint8_t farWater(const voxel::TerrainColumn& c) const override;
     float detail(float x, float z, uint8_t paint) const override;
 
 private:
     uint8_t surfaceKind(const voxel::TerrainColumn& c) const;
-    float m_detailScale, m_detailHeight;
+    float m_detailScale, m_detailHeight, m_seaLevel;
     voxel::Noise2D m_detail, m_variation;
 };
 

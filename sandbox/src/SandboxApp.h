@@ -9,6 +9,7 @@
 #include "voxel/render/VoxelRenderer.h"
 #include "vehicles/Airplane.h"
 #include "vehicles/NavLights.h"
+#include "world/Effects.h"
 #include "world/RunwayLights.h"
 #include "world/Weather.h"
 #include "voxel/world/Scene.h"
@@ -42,6 +43,7 @@ private:
     void loadVoxModels();
     void reloadShaders();
     void explodeAtCursor();
+    int blast(glm::vec3 at, float radius, float strength); // scene explode + fire/smoke/splash
     void throwCrate();
     void placeLightAtCursor();
     void setNight(bool night);
@@ -82,6 +84,11 @@ private:
     double m_lastOrbitInput = 0.0;
     double m_frameDt = 1.0 / 60.0;
     bool m_autopilot = false; // test pilot for unattended runs (PLANE_AUTO=1)
+    // PLANE_SPAWN="x,y,z,headingDeg,speed": start the airplane in the air there once the map is
+    // ready; the test pilot then holds that height (low passes over water for the spray).
+    std::optional<glm::vec4> m_planeSpawn;
+    float m_planeSpawnSpeed = 60.0f;
+    float m_holdAltitude = -1e6f; // PLANE_SPAWN height the test pilot holds (-1e6: none)
     // Mouse aim (default): the mouse moves an aim point on screen (stored as world yaw/pitch), the
     // camera stays behind the airplane's nose, and the airplane's instructor flies towards the aim.
     // Hold C to orbit around the airplane without moving the aim. M switches to direct keyboard
@@ -124,6 +131,8 @@ private:
     // navigation lights. Each frame's sprites and point lights are gathered in onRender.
     std::unique_ptr<voxel::LightSpriteRenderer> m_lightSprites;
     voxel::LightSpriteSettings m_lightSpriteSettings;
+    voxel::ParticleSystem m_particles; // voxel spray, splashes, debris, smoke (drawn by the renderer)
+    game::Effects m_effects;           // where the game throws them
     game::RunwayLights m_runwayLights;
     game::NavLights m_navLights;
     bool m_runwayLightsOn = true;

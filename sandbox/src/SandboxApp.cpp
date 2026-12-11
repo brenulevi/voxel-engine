@@ -122,6 +122,9 @@ void SandboxApp::onInit() {
     game::applyWeather(m_cloudSettings, m_weather); // the storm sits at the map center (the world origin)
     m_lightSprites = std::make_unique<voxel::LightSpriteRenderer>(engineAssetPath("shaders"));
     m_scene = std::make_unique<voxel::Scene>();
+    m_scene->particles = &m_particles;
+    m_voxelRenderer->setParticles(&m_particles);
+    m_particles.floorHeight = [this](float x, float z) { return m_terrain && m_map ? game::Effects::floorAt(m_map.get(), x, z) : 0.0f; };
 
     m_camera.position = {-6.0f, 5.0f, 14.0f};
     m_camera.yaw = glm::radians(-25.0f);
@@ -146,6 +149,8 @@ void SandboxApp::onInit() {
         m_mapCell = m_mapSize <= 512 ? 0.4f : m_mapSize <= 2048 ? 0.5f : m_mapSize <= 8192 ? 1.0f : 2.0f;
     }
     if (const char* v = std::getenv("MAP_BEYOND")) m_terrainSettings.beyondMap = float(std::atof(v)); // sea past the edge (m)
+    if (const char* v = std::getenv("WAVE_HEIGHT")) m_renderSettings.waves.amplitude = float(std::atof(v)); // 0 = flat water
+    if (const char* v = std::getenv("WAVE_FOAM")) m_renderSettings.waves.foam = float(std::atof(v));
     if (const char* v = std::getenv("WATER_MAX_DEPTH")) m_terrainSettings.maxWaterDepth = float(std::atof(v));
     if (const char* v = std::getenv("WATER_OPAQUE_LEVEL")) m_terrainSettings.opaqueWaterLevel = std::atoi(v);
     if (const char* v = std::getenv("MAP_LOAD")) loadMap(v);
@@ -279,6 +284,7 @@ void SandboxApp::spawnAirplane(glm::vec3 position, glm::quat rotation, float spe
     m_airplane = std::make_unique<game::Airplane>(model.spec);
     m_plane = &m_scene->add(std::move(model.object), voxel::BodyType::Dynamic, rotation * glm::vec3(0, 0, -speed));
     m_airplane->attach(*m_scene, *m_plane);
+    m_airplane->onCrash = [this](glm::vec3 at, float radius) { m_effects.blast(m_particles, m_terrain ? m_map.get() : nullptr, at, radius); };
     m_navLights = [&] { auto n = game::NavLights::fromObject(*m_plane); n.navigation = m_navLights.navigation; n.strobes = m_navLights.strobes; return n; }();
     m_airplane->controls.throttle = throttle;
     voxel::log::info("Airplane spawned at (", position.x, ", ", position.y, ", ", position.z, ")");
@@ -351,6 +357,13 @@ void SandboxApp::updateAirplaneControls(float dt) {
         m_mouseAim = true;
         c.throttle = 1.0f;
         c.flaps = 0.0f;
+        if (m_holdAltitude > -1e5f && m_plane) {
+            // Hold the PLANE_SPAWN height, straight on.
+            const float err = m_holdAltitude - m_plane->position.y;
+            m_aimPitch = std::clamp(err * 0.02f, -0.12f, 0.15f);
+            c.throttle = 0.75f;
+            return;
+        }
         if (t.wheelsOnGround > 0 && t.airspeed < 30.0f) m_aimPitch = 0.0f;
         else if (t.heightAboveGround < 150.0f) m_aimPitch = glm::radians(12.0f);
         else {
@@ -617,7 +630,13 @@ void SandboxApp::explodeAtCursor() {
     auto hit = m_scene->raycast(origin, dir, 500.0f);
     if (!hit) return;
     m_selected = nullptr; // the hit object may split or vanish
-    m_lastCarved = m_scene->explode(hit->hit.worldPos, m_carveRadius, m_blastStrength);
+    m_lastCarved = blast(hit->hit.worldPos, m_carveRadius, m_blastStrength);
+}
+
+int SandboxApp::blast(glm::vec3 at, float radius, float strength) {
+    const int removed = m_scene->explode(at, radius, strength);
+    m_effects.blast(m_particles, m_terrain ? m_map.get() : nullptr, at, radius);
+    return removed;
 }
 
 void SandboxApp::throwCrate() {
@@ -782,6 +801,29 @@ void SandboxApp::terrainEditorUI() {
         if (ImGui::Button("Generate new map (replaces the current one)")) newMap();
         ImGui::EndDisabled();
     }
+    if (ImGui::CollapsingHeader("Water & particles")) {
+        auto& w = m_renderSettings.waves;
+        ImGui::Checkbox("Waves", &w.enabled);
+        ImGui::SliderFloat("Wave height (m, half)", &w.amplitude, 0.0f, 2.0f, "%.2f");
+        ImGui::SliderFloat("Wavelength (m)", &w.wavelength, 2.0f, 60.0f, "%.1f");
+        ImGui::SliderFloat("Wave speed", &w.speed, 0.0f, 3.0f, "%.2f");
+        ImGui::SliderFloat2("Wave direction", &w.direction.x, -1.0f, 1.0f, "%.2f");
+        ImGui::SliderFloat("Foam", &w.foam, 0.0f, 1.0f, "%.2f");
+        auto& e = m_effects.settings;
+        ImGui::Checkbox("Splashes", &e.splashes);
+        ImGui::SameLine();
+        ImGui::Checkbox("Plane spray", &e.planeSpray);
+        ImGui::SameLine();
+        ImGui::Checkbox("Crest spray", &e.crestSpray);
+        ImGui::SameLine();
+        ImGui::Checkbox("Blast fire", &e.blastFire);
+        ImGui::SliderFloat("Splash size", &e.splashScale, 0.1f, 3.0f, "%.2f");
+        ImGui::SliderFloat("Crest spray / s", &e.crestSprayRate, 0.0f, 400.0f, "%.0f");
+        ImGui::SliderInt("Debris particles per blast", &m_scene->destruction.debrisParticles, 0, 5000);
+        int maxP = m_particles.maxParticles();
+        if (ImGui::SliderInt("Max particles", &maxP, 1000, 200000, "%d", ImGuiSliderFlags_Logarithmic)) m_particles.setMaxParticles(maxP);
+        ImGui::Text("Particles: %d", m_particles.count());
+    }
     if (ImGui::CollapsingHeader("Streaming")) {
         ImGui::SliderFloat("Voxel radius (m)", &m_terrainSettings.nearRadius, 10.0f, 120.0f, "%.0f");
         ImGui::SliderFloat("Far radius (m)", &m_terrainSettings.farRadius, 500.0f, 40000.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
@@ -931,6 +973,14 @@ void SandboxApp::readProfileEnv() {
         if (m_screenshotWithHud) m_showDebug = false;
     }
     if (const char* v = env("PLANE_AUTO")) m_autopilot = std::atoi(v) != 0; // test pilot flies the airplane
+    if (const char* v = env("PLANE_SPAWN")) {
+        glm::vec4 p;
+        float speed = 60.0f;
+        if (std::sscanf(v, "%f,%f,%f,%f,%f", &p.x, &p.y, &p.z, &p.w, &speed) >= 4) {
+            m_planeSpawn = p;
+            m_planeSpawnSpeed = speed;
+        }
+    }
     if (const char* v = env("PROFILE_FREE_CURSOR")) m_freeCursor = std::atoi(v) != 0; // start with the cursor shown (Tab)
     // VOXEL_SOFT_CURSOR=1: hide the system cursor and let ImGui draw it in the frame (test for
     // compositor stalls while the free cursor moves).
@@ -956,7 +1006,7 @@ void SandboxApp::applyProfileCamera() {
     if (m_profileBlast && m_map && elapsed >= m_profileBlastTime) {
         const glm::vec4 b = *m_profileBlast;
         const glm::vec3 at(b.x, m_map->height(b.x, b.y), b.y);
-        const int removed = m_scene->explode(at, b.z, b.w);
+        const int removed = blast(at, b.z, b.w);
         voxel::log::info("PROFILE blast at t=", elapsed, " (", at.x, ", ", at.y, ", ", at.z, ") radius ", b.z,
                          ": ", removed, " voxels");
         m_profileBlast.reset();
@@ -1082,7 +1132,7 @@ void SandboxApp::profileFrame(double dt) {
                       " | drawn main=%d (far %d, inside %d) cascades=[%d %d %d %d] (far [%d %d %d %d]) lights=%d shadowed=%d ptFaces/frame=%.2f ptDraws/frame=%.1f sunCacheRedraws/frame=%.2f"
                       " | terrain near=%d (+%d) far=%d (+%d) farH avg=%.0f max=%d maxSteps=%d vox3D=%.0fMB (far %.0fMB) occ=%.2fMB"
                       " | occBuild near %.3fms/tile (%d) far %.3fms/tile (%d) obj %.3fms (%d) edits %.3fms/chunk (%d chunks)"
-                      " | %dx%d vsync=%d skip=%d tcull=%d tearly=%d farCulled=%d cdepth=%d (1/%d, %.2fMB) moving=%d%s",
+                      " | %dx%d vsync=%d skip=%d tcull=%d tearly=%d farCulled=%d cdepth=%d (1/%d, %.2fMB) moving=%d%s particles=%d",
                       now - m_profileStart, fps, a[0], a[1], a[2], m_physicsSteps, a[3], a[4], a[5], a[6], a[7], a[8], a[9],
                       a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[22], s.gpuValid ? "" : " (gpu n/a)",
                       s.objectsDrawn, s.farObjectsDrawn, s.insideObjectsDrawn, s.shadowCascadeDrawn[0], s.shadowCascadeDrawn[1],
@@ -1097,7 +1147,7 @@ void SandboxApp::profileFrame(double dt) {
                       editChunks, fb.x, fb.y,
                       window().vsync() ? 1 : 0, m_renderSettings.skipEmpty ? 1 : 0, m_renderSettings.cullHiddenFarTerrain ? 1 : 0,
                       m_renderSettings.terrainEarlyTest ? 1 : 0, s.farObjectsCulled, m_renderSettings.coarseDepth ? 1 : 0,
-                      m_renderSettings.coarseDepthDiv, double(s.coarseBytes) / 1048576.0, moving, movingNames.c_str());
+                      m_renderSettings.coarseDepthDiv, double(s.coarseBytes) / 1048576.0, moving, movingNames.c_str(), m_particles.count());
         voxel::log::info(line);
         if (s.fragCountsValid) {
             // Per pixel of the screen: fragments that ran the shader, rejected by early Z, missed,
@@ -1244,6 +1294,13 @@ void SandboxApp::onUpdate(double dt) {
     }
 
     pollMapJob();
+    if (m_planeSpawn && m_map && m_terrain) {
+        const glm::vec4 p = *m_planeSpawn;
+        m_planeSpawn.reset();
+        spawnAirplane(glm::vec3(p), glm::angleAxis(glm::radians(-p.w), glm::vec3(0, 1, 0)), m_planeSpawnSpeed, 0.75f);
+        m_holdAltitude = p.y;
+        setFlyCamera(false);
+    }
     applyProfileCamera(); // again: the map may have just arrived
     const auto t0 = std::chrono::steady_clock::now();
     if (m_terrain) {
@@ -1253,6 +1310,15 @@ void SandboxApp::onUpdate(double dt) {
     m_cpuTerrainMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
     m_frameRow.terrainMs = m_cpuTerrainMs;
     if (m_terrain) m_frameRow.terrain = m_terrain->stats();
+
+    // Waves and particles (spray, splashes, debris).
+    m_particles.frozen = m_paused;
+    if (!m_paused) {
+        m_renderSettings.waves.time += float(dt);
+        m_effects.update(float(dt), m_particles, *m_scene, m_terrain ? m_map.get() : nullptr, m_renderSettings.waves,
+                         m_camera.position, m_plane);
+        m_particles.update(float(dt));
+    }
 
     float fps = dt > 0.0 ? static_cast<float>(1.0 / dt) : 0.0f;
     m_fpsSmoothed = m_fpsSmoothed == 0.0f ? fps : m_fpsSmoothed * 0.95f + fps * 0.05f;

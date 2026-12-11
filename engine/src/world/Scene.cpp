@@ -103,7 +103,12 @@ std::optional<SceneHit> Scene::raycast(glm::vec3 origin, glm::vec3 dir, float ma
 
 int Scene::explode(glm::vec3 center, float radius, float strength) {
     int removed = 0;
-    for (auto& o : m_objects) removed += o->carveSphere(center, radius, strength);
+    std::vector<VoxelObject::RemovedVoxel> gone;
+    for (auto& o : m_objects) {
+        gone.clear();
+        removed += o->carveSphere(center, radius, strength, particles ? &gone : nullptr);
+        if (particles && !gone.empty()) emitDebris(*o, gone, center, radius);
+    }
     processChanges(); // split now so the new pieces get pushed by the blast too
 
     const float reach = radius * 2.0f;
@@ -119,6 +124,41 @@ int Scene::explode(glm::vec3 center, float radius, float strength) {
         m_physics.addImpulse(o->physicsBody, dir * destruction.explosionImpulse * falloff * mass);
     }
     return removed;
+}
+
+namespace {
+glm::vec3 linearColor(glm::u8vec4 c) { return glm::pow(glm::vec3(c) / 255.0f, glm::vec3(2.2f)); }
+}
+
+void Scene::emitDebris(const VoxelObject& o, const std::vector<VoxelObject::RemovedVoxel>& gone, glm::vec3 center, float radius) {
+    const int budget = destruction.debrisParticles;
+    if (budget <= 0) return;
+    const glm::mat4 toWorld = o.localToWorld();
+    const Palette& pal = o.palette();
+    // Every n-th voxel, bigger cubes when thinned out, so the volume thrown out looks about right.
+    const size_t step = std::max<size_t>(1, (gone.size() + size_t(budget) - 1) / size_t(budget));
+    const float size = o.voxelSize() * std::min(3.0f, std::cbrt(float(step)));
+    uint32_t h = 0x9E3779B9u ^ uint32_t(gone.size());
+    auto rnd = [&] { h ^= h << 13; h ^= h >> 17; h ^= h << 5; return float(h & 0xFFFF) / 65535.0f; };
+    for (size_t i = 0; i < gone.size(); i += step) {
+        const auto& g = gone[i];
+        if (isFluid(pal.materials[g.palette])) continue;
+        VoxelParticle p;
+        p.position = glm::vec3(toWorld * glm::vec4(glm::vec3(g.cell) + 0.5f, 1.0f));
+        glm::vec3 d = p.position - center;
+        const float dist = glm::length(d);
+        d = dist > 1e-3f ? d / dist : glm::vec3(0, 1, 0);
+        d = glm::normalize(d + glm::vec3(rnd() - 0.5f, rnd() * 0.8f + 0.2f, rnd() - 0.5f));
+        const float speed = destruction.debrisSpeed * (1.5f - 0.7f * std::min(dist / std::max(radius, 1e-3f), 1.0f)) * (0.4f + 0.8f * rnd());
+        p.velocity = d * speed;
+        p.size = size * (0.7f + 0.6f * rnd());
+        p.color = linearColor(pal.colors[g.palette]) * (0.9f + 0.2f * rnd());
+        p.life = 1.5f + 2.0f * rnd();
+        p.drag = 0.4f;
+        p.endSize = 0.3f;
+        p.bounce = 0.25f;
+        particles->emit(p);
+    }
 }
 
 void Scene::processChanges() {
@@ -154,6 +194,7 @@ void Scene::splitIslands(size_t index, std::vector<Piece>& spawned) {
     VoxelObject& o = *m_objects[index];
     m_stats.lastSplitPieces = 0;
     m_stats.lastDustVoxels = 0;
+    m_dustThisSplit = 0;
     const auto islands = o.connectivity.islands(o);
 
     if (islands.empty()) return;
@@ -186,6 +227,7 @@ void Scene::splitIslands(size_t index, std::vector<Piece>& spawned) {
             piece->name = o.name.substr(0, o.name.find(" piece")) + " piece";
             piece->setPalette(o.palette());
         }
+        uint8_t dustColor = 1;
         // Move the island's voxels, chunk part by chunk part.
         for (auto [chunk, comp] : isl.parts) {
             const glm::ivec3 base = o.chunkMin(chunk), size = o.chunkMax(chunk) - base;
@@ -195,11 +237,26 @@ void Scene::splitIslands(size_t index, std::vector<Piece>& spawned) {
                         if (o.connectivity.label(chunk, {x, y, z}) != comp) continue;
                         glm::ivec3 g = base + glm::ivec3(x, y, z);
                         if (piece) piece->set(g - pmin, o.get(g));
+                        else if (o.get(g)) dustColor = o.get(g);
                         o.set(g, 0);
                     }
         }
         if (!piece) {
             m_stats.lastDustVoxels += int(isl.count);
+            if (particles && destruction.dustParticles > 0) {
+                // The island's voxels fall as particles (its bounding box center, in its colors).
+                VoxelParticle p;
+                const glm::vec3 c = glm::vec3(toWorld * glm::vec4(glm::vec3(pmin) + glm::vec3(pdims) * 0.5f, 1.0f));
+                const uint8_t v = dustColor;
+                p.position = c;
+                p.size = o.voxelSize() * std::min(2.0f, std::cbrt(float(isl.count)));
+                p.color = linearColor(o.palette().colors[v]);
+                p.velocity = glm::vec3(0.0f, 1.0f, 0.0f);
+                p.life = 2.0f;
+                p.endSize = 0.4f;
+                p.bounce = 0.2f;
+                if (m_dustThisSplit++ < destruction.dustParticles) particles->emit(p);
+            }
             continue;
         }
 

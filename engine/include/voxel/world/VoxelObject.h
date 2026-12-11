@@ -91,7 +91,9 @@ public:
     std::optional<VoxelHit> raycast(glm::vec3 origin, glm::vec3 dir, float maxDistance) const;
     // Blast damage: a voxel at distance d breaks if strength * (1 - d / (radius * blastRadiusScale))
     // reaches its material's hardness. Returns voxels removed.
-    int carveSphere(glm::vec3 worldCenter, float radius, float strength = 1.0f);
+    // removed: if given, receives the grid cell and palette index of every voxel taken out.
+    struct RemovedVoxel { glm::ivec3 cell; uint8_t palette; };
+    int carveSphere(glm::vec3 worldCenter, float radius, float strength = 1.0f, std::vector<RemovedVoxel>* removed = nullptr);
 
     // --- Chunks ------------------------------------------------------------
     static constexpr int kChunkSize = 16;

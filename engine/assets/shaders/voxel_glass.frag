@@ -26,6 +26,46 @@ layout(location = 2) out vec4 outRefract; // xy = where to read the scene, z = g
 
 const float kGlassIOR = 1.5, kWaterIOR = 1.33;
 
+// Waves: whether a water cell is above the wave surface (then the ray passes through it). The
+// stored surface is the crest; troughs go down to 2 * amplitude below it. Waves fade out with
+// distance (kWaveFar), where they'd be a voxel or less and only cost. The surface is worked out
+// once per column the ray crosses (cached), starting from the tile's highest surface (uGlassTop),
+// which is where most columns end (flat sea).
+const vec2 kWaveFar = vec2(40.0, 120.0); // full waves before x m from the camera, none after y
+ivec2 gCol = ivec2(-1 << 30);
+float gColSurface = 1e9; // grid row of this column's wave surface (cells above it are cut)
+float gWave = 0.0;
+bool waveCut(ivec3 cell, uint v) {
+    if (uWaves.x <= 0.0 || !isWater(v)) return false;
+    if (cell.xz != gCol) {
+        gCol = cell.xz;
+        gColSurface = 1e9;
+        float strength = texelFetch(uPalette, ivec2(int(v), 0), 0).a;
+        vec3 w = (uModel * vec4(vec3(cell) + 0.5, 1.0)).xyz;
+        float fade = 1.0 - smoothstep(kWaveFar.x, kWaveFar.y, distance(w, uCameraPos));
+        float dropMax = 2.0 * uWaves.x * strength * fade / uVoxelSize; // rows
+        if (dropMax >= 0.5) {
+            int rows = int(ceil(dropMax));
+            // Top of the column's water: first non-water row going up, from the tile's top surface
+            // when that's where it ends, else searched up from this cell.
+            int top = -1;
+            int gt = int(uGlassTop);
+            if (uGlassTop >= 0.0 && gt > 0 && isWater(voxelAt(ivec3(cell.x, gt - 1, cell.z))) &&
+                (gt >= int(uDims.y) || !isWater(voxelAt(ivec3(cell.x, gt, cell.z))))) top = gt;
+            else
+                for (int k = 1; k <= rows + 1; ++k) {
+                    ivec3 c = cell + ivec3(0, k, 0);
+                    if (!insideGrid(c) || !isWater(voxelAt(c))) { top = cell.y + k; break; }
+                }
+            if (top >= 0) {
+                gWave = waveHeight(w.xz);
+                gColSurface = float(top) - (1.0 - gWave) * 0.5 * dropMax; // crest: top, trough: top - dropMax
+            }
+        }
+    }
+    return float(cell.y) + 0.5 > gColSurface;
+}
+
 // Follows a ray that has just entered glass at p (grid space) through the glass voxels, bending it
 // with Snell's law where it leaves. Rays that hit a face too steeply reflect back inside (total
 // internal reflection) and keep going, up to a few times. Multiplies T by the absorption along the
@@ -98,6 +138,54 @@ void main() {
     int maxSteps = int(uDims.x + uDims.y + uDims.z) + 2;
     ivec3 cell; vec3 nLocal; float t;
     if (!march(ro, rd, tStart, tb.y, maxSteps, false, cell, nLocal, t)) discard;
+    // Far tiles under loaded near tiles are thrown away below anyway: before the wave walk.
+    if (uTerrainRole == 2 && hiddenUnderNearTerrain((uModel * vec4(ro + rd * t, 1.0)).xyz)) discard;
+    // Waves: water above the wave surface isn't there. Walk on through it (a lean DDA of its own)
+    // to the first cell that is: water under the surface (the hit), an opaque voxel (the scene
+    // already shows it: discard) or empty space (march on from there). Inside one body of water
+    // the surface is the tile's top (uGlassTop) lowered by the wave, and the wave strength and
+    // distance fade are those of the first cell, so each column costs one wave evaluation.
+    for (int pass = 0; pass < 3 && uWaves.x > 0.0; ++pass) {
+        uint wpal = voxelAt(cell);
+        if (!waveCut(cell, wpal)) break;
+        float strength = texelFetch(uPalette, ivec2(int(wpal), 0), 0).a;
+        vec3 w0 = (uModel * vec4(ro + rd * t, 1.0)).xyz;
+        float drop = 2.0 * uWaves.x * strength * (1.0 - smoothstep(kWaveFar.x, kWaveFar.y, distance(w0, uCameraPos))) / uVoxelSize;
+        float top = uGlassTop >= 0.0 ? uGlassTop : gColSurface + drop; // gColSurface: from waveCut
+        vec3 invD = 1.0 / rd;
+        ivec3 stp = ivec3(sign(rd));
+        vec3 tDelta = abs(invD);
+        vec3 tMax = (vec3(cell) + max(vec3(stp), 0.0) - ro) * invD;
+        // World position of a cell center is linear in the cell: precompute the x, z mapping.
+        vec2 xz0 = (uModel * vec4(0.5, 0.5, 0.5, 1.0)).xz;
+        vec2 xzX = (uModel * vec4(1.0, 0.0, 0.0, 0.0)).xz, xzZ = (uModel * vec4(0.0, 0.0, 1.0, 0.0)).xz;
+        ivec2 col = cell.xz;
+        float surf = top - (1.0 - gWave) * 0.5 * drop;
+        bool resume = false, hit = false;
+        vec3 stepN = vec3(0.0);
+        for (int i = 0; i < 768; ++i) {
+            if (tMax.x < tMax.y && tMax.x < tMax.z) {
+                t = tMax.x; tMax.x += tDelta.x; cell.x += stp.x; stepN = vec3(-float(stp.x), 0.0, 0.0);
+            } else if (tMax.y < tMax.z) {
+                t = tMax.y; tMax.y += tDelta.y; cell.y += stp.y; stepN = vec3(0.0, -float(stp.y), 0.0);
+            } else {
+                t = tMax.z; tMax.z += tDelta.z; cell.z += stp.z; stepN = vec3(0.0, 0.0, -float(stp.z));
+            }
+            if (t > tb.y || !insideGrid(cell)) discard;
+            uint v = voxelAt(cell);
+            if (v == 0u) { resume = true; break; }
+            if (v != wpal && !isWater(v)) discard; // opaque (or glass) in front of the surface
+            if (cell.x != col.x || cell.z != col.y) {
+                col = cell.xz;
+                gWave = waveHeight(xz0 + float(cell.x) * xzX + float(cell.z) * xzZ);
+                surf = top - (1.0 - gWave) * 0.5 * drop;
+            }
+            if (float(cell.y) + 0.5 <= surf) { hit = true; nLocal = stepN; break; }
+        }
+        if (hit) break;
+        if (!resume) discard;
+        if (!march(ro, rd, t, tb.y, maxSteps, false, cell, nLocal, t)) discard;
+    }
     uint pal = voxelAt(cell);
     if (!isGlass(pal)) discard; // an opaque voxel of this object is in front
     if (nLocal == vec3(0.0)) nLocal = jumped ? vec3(0.0, 1.0, 0.0) : entryNormal(ro, rd);
@@ -162,6 +250,17 @@ void main() {
     }
 
     vec3 n = normalize(mat3(uModel) * nLocal);
+    // The sides of wave steps: light them mostly like the surface (a voxel step in a wave, not a
+    // wall), a little darker so the steps still read.
+    float sideShade = 1.0;
+    if (water && abs(nLocal.y) < 0.5 && !continued) { n = normalize(mix(n, vec3(0.0, 1.0, 0.0), 0.5)); sideShade = 0.72; }
+    // Wave troughs a little darker than crests (more water under the light), so the voxel
+    // terraces read as waves even where only their tops show.
+    if (water && uWaves.x > 0.0 && !continued) {
+        vec2 xzc = (uModel * vec4(vec3(cell) + 0.5, 1.0)).xz;
+        float strength = texelFetch(uPalette, ivec2(int(pal), 0), 0).a;
+        sideShade *= mix(1.0, 0.8 + 0.25 * (waveHeight(xzc) * 0.5 + 0.5), strength * (1.0 - smoothstep(kWaveFar.x, kWaveFar.y, distance(hitWorld, uCameraPos))));
+    }
     vec3 v = normalize(uCameraPos - hitWorld);
     vec3 albedo = texelFetch(uPalette, ivec2(int(pal), 0), 0).rgb;
     float roughness = max(texelFetch(uMaterials, ivec2(int(pal), 0), 0).r, 0.04);
@@ -188,13 +287,27 @@ void main() {
         float sun = max(uSunDir.y, 0.0);
         vec3 lit = uSunColor * sun * 0.6 * (continued ? vec3(1.0) : shadow) + skyAmbient(up);
         radiance += (1.0 - F) * (vec3(1.0) - T) * albedo * lit;
+        // Foam: whole white voxels on the wave crests, more of them the higher the crest.
+        float strength = texelFetch(uPalette, ivec2(int(pal), 0), 0).a;
+        if (uWaves.x > 0.0 && uWaves.w > 0.0 && strength > 0.0 && !continued) {
+            vec2 xz = (uModel * vec4(vec3(cell) + 0.5, 1.0)).xz;
+            float crest = waveHeight(xz);
+            // Far away (waves faded out) only the biggest crests keep a few white voxels.
+            float far = smoothstep(kWaveFar.x, kWaveFar.y * 2.0, distance(hitWorld, uCameraPos));
+            float foam = smoothstep(1.0 - 0.45 * uWaves.w, 1.0, crest) * strength * (1.0 - 0.7 * far);
+            if (hash(cell + ivec3(int(floor(uWaveTime * 0.7)))) < foam) {
+                vec3 white = vec3(0.85) * (uSunColor * max(dot(n, uSunDir), 0.0) * shadow + skyAmbient(n));
+                radiance = mix(radiance, white, 0.9);
+                T *= 0.1;
+            }
+        }
     } else {
         vec3 haze = albedo * 0.04;                               // a little scattering in the glass
         radiance += haze * (uSunColor * ndl * shadow + skyAmbient(n));
         radiance += pointLighting(hitWorld, n, v, haze, vec3(0.04), shininess);
     }
 
-    vec3 tint = cascadeTint(hitWorld);
+    vec3 tint = cascadeTint(hitWorld) * sideShade;
     outRadiance = vec4(radiance * tint, 1.0);
     outTransmittance = vec4(T * (1.0 - F), 1.0);
 }

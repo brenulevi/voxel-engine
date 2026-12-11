@@ -32,6 +32,10 @@ public:
     // Voxel value for water (a palette entry with Material::Water), filling columns from the ground up
     // to the map's water surface. 0 = this style draws no water.
     virtual uint8_t water() const { return 0; }
+    // The water voxel for one wet column (default: water()). Lets a style pick e.g. a sea entry
+    // with waves and a calm one for ponds (the palette alpha of a Water entry is its wave strength,
+    // see VoxelRenderSettings::Waves).
+    virtual uint8_t water(const TerrainColumn& /*column*/) const { return water(); }
     // Water as seen from far away (far tiles from TerrainSettings::opaqueWaterLevel up): an opaque
     // palette entry (e.g. Material::WaterSurface) so those tiles skip the see-through pass. Called
     // per column, so it can follow the depth. Default: the see-through water().

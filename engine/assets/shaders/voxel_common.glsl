@@ -9,6 +9,9 @@ uniform float uVoxelSize;     // edge of one voxel (m)
 layout(binding = 16) uniform usampler3D uOccupancy;
 uniform int uSkipEmpty = 1; // 0 = plain per-voxel DDA (for comparisons)
 const uint kOccAny = 1u, kOccOpaque = 2u;
+#ifndef MARCH_SKIP
+#define MARCH_SKIP(cell, v) false // voxel_glass.frag: water above the wave surface is passed through
+#endif
 #ifndef MARCH_STEP
 #define MARCH_STEP() // voxel.frag counts DDA iterations with this (fragment counters)
 #endif
@@ -114,7 +117,7 @@ bool march(vec3 ro, vec3 rd, float tStart, float tEnd, int maxSteps, bool skipGl
             brick = cell >> 2;
         }
         uint v = voxelAt(cell);
-        if (v != 0u && !(skipGlass && isGlass(v))) return true;
+        if (v != 0u && !(skipGlass && isGlass(v)) && !MARCH_SKIP(cell, v)) return true;
         if (tMax.x < tMax.y && tMax.x < tMax.z) {
             t = tMax.x; tMax.x += tDelta.x; cell.x += stp.x; normal = vec3(-stp.x, 0, 0);
         } else if (tMax.y < tMax.z) {

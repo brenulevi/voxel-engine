@@ -1,4 +1,5 @@
 #include "voxel/render/VoxelRenderer.h"
+#include "voxel/world/Particles.h"
 #include "voxel/render/Camera.h"
 #include "voxel/render/GpuVolume.h"
 #include "voxel/world/VoxelObject.h"
@@ -129,7 +130,8 @@ VoxelRenderer::VoxelRenderer(const std::string& shaderDir)
       m_shadowFrontShader(shaderDir + "/voxel.vert", shaderDir + "/voxel_shadow_front.frag"),
       m_countShader(shaderDir + "/voxel.vert", shaderDir + "/voxel_count.frag"),
       m_coarseShader(shaderDir + "/voxel.vert", shaderDir + "/voxel_coarse.frag"),
-      m_ssaoTemporalShader(shaderDir + "/fullscreen.vert", shaderDir + "/ssao_temporal.frag") {
+      m_ssaoTemporalShader(shaderDir + "/fullscreen.vert", shaderDir + "/ssao_temporal.frag"),
+      m_particleShader(shaderDir + "/particle.vert", shaderDir + "/particle.frag") {
     glCreateBuffers(1, &m_cubeVbo);
     glNamedBufferStorage(m_cubeVbo, sizeof(kCubeVerts), kCubeVerts, 0);
     glCreateBuffers(1, &m_cubeEbo);
@@ -178,6 +180,7 @@ VoxelRenderer::~VoxelRenderer() {
     glDeleteBuffers(1, &m_cubeVbo);
     glDeleteBuffers(1, &m_cubeEbo);
     glDeleteBuffers(1, &m_lightBuffer);
+    glDeleteBuffers(1, &m_particleBuffer);
     glDeleteBuffers(1, &m_clusterCounts);
     glDeleteTextures(1, &m_tileMask);
     glDeleteBuffers(1, &m_fragCounterBuffer);
@@ -238,7 +241,7 @@ void VoxelRenderer::collectTimers() {
 
 void VoxelRenderer::reloadShaders() {
     for (Shader* s : {&m_shader, &m_shadowShader, &m_skyShader, &m_groundShader, &m_ssaoShader, &m_blurShader,
-                      &m_compositeShader, &m_pointShadowShader, &m_clusterShader, &m_glassShader, &m_frontShader, &m_shadowFrontShader, &m_countShader, &m_coarseShader, &m_ssaoTemporalShader})
+                      &m_compositeShader, &m_pointShadowShader, &m_clusterShader, &m_glassShader, &m_frontShader, &m_shadowFrontShader, &m_countShader, &m_coarseShader, &m_ssaoTemporalShader, &m_particleShader})
         s->reload();
     invalidatePointShadows();
     invalidateShadowCache();
@@ -836,6 +839,69 @@ void VoxelRenderer::ensureAoTargets(int scale) {
     for (int i = 0; i < 2; ++i) make(m_aoHist[i], m_aoHistFbo[i], GL_RGBA16F, GL_NEAREST);
 }
 
+namespace {
+// The four wave trains of VoxelRenderSettings::Waves: direction * wavenumber, and phase now.
+struct WaveTrains { glm::vec2 k[4]; glm::vec4 phase; };
+WaveTrains waveTrains(const VoxelRenderSettings::Waves& w) {
+    const float lenScale[4] = {1.0f, 0.61f, 0.37f, 0.23f};
+    const float angle[4] = {0.0f, 0.55f, -0.8f, 1.6f};
+    const float phase0[4] = {0.0f, 1.7f, 4.1f, 2.6f};
+    const glm::vec2 dir = glm::length(w.direction) > 1e-4f ? glm::normalize(w.direction) : glm::vec2(1, 0);
+    const float len = std::max(w.wavelength, 0.5f);
+    WaveTrains t;
+    for (int i = 0; i < 4; ++i) {
+        const float c = std::cos(angle[i]), s = std::sin(angle[i]);
+        const glm::vec2 d(c * dir.x - s * dir.y, s * dir.x + c * dir.y);
+        const float k = 6.2831853f / (len * lenScale[i]);
+        const float omega = std::sqrt(9.81f * k) * w.speed; // deep water
+        t.k[i] = d * k;
+        // Kept small: sin() loses precision on big arguments over a long session.
+        t.phase[i] = std::fmod(omega * w.time - phase0[i], 6.2831853f);
+    }
+    return t;
+}
+} // namespace
+
+float waveHeight(const VoxelRenderSettings::Waves& w, glm::vec2 p) {
+    // Mirrors waveHeight() in lighting.glsl.
+    const WaveTrains t = waveTrains(w);
+    const float amp[4] = {1.0f, 0.6f, 0.38f, 0.22f};
+    float h = 0.0f;
+    for (int i = 0; i < 4; ++i) h += amp[i] / 2.2f * std::sin(glm::dot(t.k[i], p) - t.phase[i]);
+    return 1.0f - 2.0f * std::pow(0.5f - 0.5f * h, 1.4f);
+}
+
+void VoxelRenderer::renderParticles(const VoxelRenderSettings& s, const Camera& camera, const glm::mat4& viewProj) {
+    m_stats.particlesDrawn = 0;
+    if (!m_particles || m_particles->count() == 0 || !m_particleShader.valid()) return;
+    const auto particles = m_particles->particles();
+    struct GpuParticle { glm::vec4 posSize, colorEmissive; };
+    std::vector<GpuParticle> data;
+    data.reserve(particles.size());
+    for (const VoxelParticle& p : particles) {
+        const float t = std::clamp(p.age / p.life, 0.0f, 1.0f);
+        const float size = p.size * (1.0f + (p.endSize - 1.0f) * t);
+        if (size <= 0.002f) continue;
+        data.push_back({glm::vec4(p.position, size), glm::vec4(p.color, p.emissive)});
+    }
+    if (data.empty()) return;
+    if (data.size() > m_particleCapacity) {
+        glDeleteBuffers(1, &m_particleBuffer);
+        m_particleCapacity = std::max<size_t>(data.size() * 3 / 2, 4096);
+        glCreateBuffers(1, &m_particleBuffer);
+        glNamedBufferStorage(m_particleBuffer, m_particleCapacity * sizeof(GpuParticle), nullptr, GL_DYNAMIC_STORAGE_BIT);
+    }
+    glNamedBufferSubData(m_particleBuffer, 0, data.size() * sizeof(GpuParticle), data.data());
+    m_particleShader.bind();
+    setLightingUniforms(m_particleShader, s, camera);
+    m_particleShader.set("uViewProj", viewProj);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, m_particleBuffer);
+    glBindVertexArray(m_emptyVao);
+    glDrawArraysInstanced(GL_TRIANGLES, 0, 36, GLsizei(data.size()));
+    glBindVertexArray(m_cubeVao);
+    m_stats.particlesDrawn = int(data.size());
+}
+
 void VoxelRenderer::setLightingUniforms(Shader& s, const VoxelRenderSettings& st, const Camera& camera) {
     s.set("uShadowMap", 2);
     for (int i = 0; i < kCascades; ++i) s.set("uLightViewProj[" + std::to_string(i) + "]", m_lightViewProj[i]);
@@ -863,6 +929,16 @@ void VoxelRenderer::setLightingUniforms(Shader& s, const VoxelRenderSettings& st
     s.set("uClusterDepth", m_clusterDepth);
     s.set("uPointShadowTint", 11);
     s.set("uPointShadowsEnabled", st.pointShadows ? 1 : 0);
+    const glm::vec2 wd = glm::length(st.waves.direction) > 1e-4f ? glm::normalize(st.waves.direction) : glm::vec2(1, 0);
+    s.set("uWaves", glm::vec4(st.waves.enabled ? st.waves.amplitude : 0.0f, std::max(st.waves.wavelength, 0.5f),
+                              st.waves.speed, st.waves.foam));
+    s.set("uWaveDir", wd);
+    s.set("uWaveTime", st.waves.time);
+    {
+        WaveTrains w = waveTrains(st.waves);
+        for (int i = 0; i < 4; ++i) s.set("uWaveK[" + std::to_string(i) + "]", w.k[i]);
+        s.set("uWavePhase", w.phase);
+    }
 }
 
 void VoxelRenderer::upload(VoxelObject& obj) {
@@ -1586,6 +1662,7 @@ void VoxelRenderer::render(std::span<const std::unique_ptr<VoxelObject>> objects
             for (const Visible& v : outside) draw(front, v);
         }
         glCullFace(GL_BACK);
+        renderParticles(s, camera, viewProj);
         endTimer();
 
         // Diagnostic: the same draws again with the counting shader (draws nothing; see voxel.frag).

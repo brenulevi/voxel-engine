@@ -80,7 +80,7 @@ const char* terrainPaintName(TerrainPaint p) {
 // --- Look ----------------------------------------------------------------------------
 
 NaturalTerrainStyle::NaturalTerrainStyle(const TerrainNoiseParams& params)
-    : m_detailScale(params.detailScale), m_detailHeight(params.detailHeight), m_detail(params.seed ^ 0x9E3779B9u),
+    : m_detailScale(params.detailScale), m_detailHeight(params.detailHeight), m_seaLevel(params.seaLevel), m_detail(params.seed ^ 0x9E3779B9u),
       m_variation(7919u) {}
 
 voxel::Palette NaturalTerrainStyle::palette() const {
@@ -96,7 +96,9 @@ voxel::Palette NaturalTerrainStyle::palette() const {
     p.set(Marking,   {226, 226, 220, 255}, Material::Stone);
     // Water's color is what it scatters back (deep water's own color); how clear it is comes from
     // the engine's water absorption.
+    // Water's alpha is its wave strength (VoxelRenderSettings::Waves): the sea gets full waves.
     p.set(Water,     {34, 96, 112, 255},   Material::Water);
+    p.set(CalmWater, {34, 96, 112, 50},    Material::Water);
     p.set(Mud,       {92, 82, 66, 255},    Material::Dirt);
     p.set(DeepFloor, {24, 44, 52, 255},    Material::Dirt);  // raised floor of deep water: reads as depth
     // Opaque water for far tiles, roughly the color see-through water shows at that depth.
@@ -109,6 +111,10 @@ voxel::Palette NaturalTerrainStyle::palette() const {
 float NaturalTerrainStyle::detail(float x, float z, uint8_t paint) const {
     if (m_detailHeight <= 0.0f || paint >= uint8_t(TerrainPaint::Runway)) return 0.0f;
     return m_detail.fbm(glm::vec2(x, z) / m_detailScale, 3) * 2.5f * m_detailHeight;
+}
+
+uint8_t NaturalTerrainStyle::water(const TerrainColumn& c) const {
+    return c.water <= m_seaLevel + 0.5f ? Water : CalmWater;
 }
 
 uint8_t NaturalTerrainStyle::farWater(const TerrainColumn& c) const {
