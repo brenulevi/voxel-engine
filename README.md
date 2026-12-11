@@ -338,10 +338,14 @@ The sky and the fog unproject the view without the camera's translation, so the 
 
 ## Clouds
 
-`CloudRenderer` draws three layers of voxel clouds over the frame: stratus (a low sheet, off by default),
+`CloudRenderer` draws three layers of voxel clouds: stratus (a low sheet, off by default),
 cumulus with cumulonimbus towers, and cirrus. Each layer is a grid of big voxels (40-60 m) that repeats in x and z
-and drifts with the wind. It is raymarched at half resolution against the scene depth (DDA, skipping empty 8x8x8
-bricks) and upsampled with depth-aware weights. Sunlight through every voxel is baked by a compute shader when the
+and drifts with the wind. Hand it to the renderer with `VoxelRenderer::setClouds()`: after the scene and glass
+passes it is raymarched at half resolution against the scene depth (DDA, skipping empty 8x8x8 bricks), and the
+composite upsamples it with depth-aware weights. The ray is split at the nearest glass (the glass pass writes its
+depth), so the composite can layer it right: scene, clouds behind the glass, the glass, clouds in front of it. A
+canopy, a window or the sea stays visible with clouds behind it, and clouds between you and the sea still cover
+it. `transmittanceTexture()` gives how much shows through the clouds, for distant lights and the lens flare. Sunlight through every voxel is baked by a compute shader when the
 sun or the clouds change. Clouds also shade the sunlight on everything below them: `sunShadow()` in
 `lighting.glsl` multiplies in `cloudShadow()`, so call `CloudRenderer::prepare()` before `VoxelRenderer::render()`.
 Which layers are out and how they look is the game's choice: the sandbox's weather presets

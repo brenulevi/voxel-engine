@@ -20,6 +20,8 @@ uniform float uMaxRadiance;
 uniform float uFogDensity;  // per meter at y = 0 (already scaled for lights)
 uniform float uFogFalloff;
 uniform sampler2D uSceneDepth; // reversed Z, 0..1
+uniform sampler2D uCloudT;     // total cloud transmittance up to the scene (r), low resolution
+uniform int uHasClouds;
 
 out vec2 vOffset;          // pixels from the sprite center
 flat out vec3 vRadiance;   // at the center
@@ -68,8 +70,12 @@ void main() {
         }
     }
 
+    // Clouds in front (far pass only).
+    float clouds = 1.0;
+    if (uHasClouds != 0) clouds = textureLod(uCloudT, clamp(uv, vec2(0.0), vec2(1.0)), 0.0).r;
+
     // Light reaching the eye, spread over the gaussian (sum of exp(-r^2 / 2 sigma^2) = 2 pi sigma^2).
-    float irradiance = s.colorIntensity.a * cone * fogTransmittance(p) / (d * d);
+    float irradiance = s.colorIntensity.a * cone * fogTransmittance(p) * clouds / (d * d);
     float peak = irradiance / (uPixelAngle * uPixelAngle) / (6.2831853 * sigma * sigma);
     vec3 radiance = s.colorIntensity.rgb * peak;
     float m = max(radiance.r, max(radiance.g, radiance.b));

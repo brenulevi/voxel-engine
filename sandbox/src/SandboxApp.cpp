@@ -119,6 +119,7 @@ voxel::VoxelObject makeCrate(int size) {
 void SandboxApp::onInit() {
     m_voxelRenderer = std::make_unique<voxel::VoxelRenderer>(engineAssetPath("shaders"));
     m_cloudRenderer = std::make_unique<voxel::CloudRenderer>(engineAssetPath("shaders"));
+    m_voxelRenderer->setClouds(m_cloudRenderer.get(), &m_cloudSettings);
     game::applyWeather(m_cloudSettings, m_weather); // the storm sits at the map center (the world origin)
     m_lightSprites = std::make_unique<voxel::LightSpriteRenderer>(engineAssetPath("shaders"));
     m_lensFlare = std::make_unique<voxel::LensFlareRenderer>(engineAssetPath("shaders"));
@@ -221,6 +222,7 @@ void SandboxApp::onShutdown() {
     m_terrain.reset(); // waits for background generation
     m_frameLog.reset();
     m_scene.reset(); // free GPU volumes and bodies while the context is alive
+    m_voxelRenderer->setClouds(nullptr, nullptr);
     m_cloudRenderer.reset();
     m_lightSprites.reset();
     m_lensFlare.reset();
@@ -1351,16 +1353,13 @@ void SandboxApp::onRender(double alpha) {
     if (m_runwayLightsOn && m_runway && m_terrain) m_runwayLights.emit(lightTime, m_frameSprites, &m_frameLights);
     if (m_plane) m_navLights.emit(*m_plane, renderAlpha, lightTime, m_frameSprites, m_frameLights);
 
-    m_voxelRenderer->render(m_scene->objects(), m_frameLights, m_camera, window().aspectRatio(), m_renderSettings,
-                            renderAlpha);
-    // Far lights before the clouds (so clouds in front hide them), near ones after.
-    m_lightSprites->render(voxel::LightSpriteRenderer::kFar, m_frameSprites, m_camera, window().aspectRatio(),
-                           m_renderSettings, m_lightSpriteSettings, m_voxelRenderer->depthTexture(), window().framebufferSize());
     m_cloudRenderer->setGpuTimer(m_renderSettings.gpuTimers);
-    m_cloudRenderer->render(m_camera, window().aspectRatio(), m_renderSettings, m_cloudSettings,
-                            m_voxelRenderer->depthTexture(), window().framebufferSize());
-    m_lightSprites->render(voxel::LightSpriteRenderer::kNear, m_frameSprites, m_camera, window().aspectRatio(),
-                           m_renderSettings, m_lightSpriteSettings, m_voxelRenderer->depthTexture(), window().framebufferSize());
+    m_voxelRenderer->render(m_scene->objects(), m_frameLights, m_camera, window().aspectRatio(), m_renderSettings,
+                            renderAlpha); // clouds included (setClouds)
+    const unsigned cloudT = m_cloudRenderer->transmittanceTexture();
+    for (auto pass : {voxel::LightSpriteRenderer::kFar, voxel::LightSpriteRenderer::kNear})
+        m_lightSprites->render(pass, m_frameSprites, m_camera, window().aspectRatio(), m_renderSettings,
+                               m_lightSpriteSettings, m_voxelRenderer->depthTexture(), window().framebufferSize(), cloudT);
     m_lensFlare->render(m_camera, window().aspectRatio(), m_renderSettings, m_lensFlareSettings,
                         m_voxelRenderer->depthTexture(), m_cloudRenderer->transmittanceTexture(), window().framebufferSize());
     m_cpuRenderMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();

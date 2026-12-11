@@ -4,7 +4,7 @@
 // blocks; points off screen count as blocked, so the flare fades as the sun leaves the frame.
 // Clouds dim it by their transmittance at the sun.
 uniform sampler2D uDepth;
-uniform sampler2D uClouds; // a = transmittance
+uniform sampler2D uClouds; // r = total cloud transmittance
 uniform int uHasClouds;
 uniform vec2 uSunUv;
 uniform vec2 uRadius; // disc radius in uv
@@ -27,6 +27,6 @@ void main() {
         }
     }
     float v = open / total;
-    if (uHasClouds != 0) v *= textureLod(uClouds, clamp(uSunUv, vec2(0.0), vec2(1.0)), 0.0).a;
+    if (uHasClouds != 0) v *= textureLod(uClouds, clamp(uSunUv, vec2(0.0), vec2(1.0)), 0.0).r;
     fragColor = vec4(v, 0.0, 0.0, 1.0);
 }

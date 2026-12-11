@@ -1,4 +1,5 @@
 #include "voxel/render/VoxelRenderer.h"
+#include "voxel/render/CloudRenderer.h"
 #include "voxel/world/Particles.h"
 #include "voxel/render/Camera.h"
 #include "voxel/render/GpuVolume.h"
@@ -193,7 +194,7 @@ VoxelRenderer::~VoxelRenderer() {
     GpuVolume::collectRetired(0.0f, true);
     deleteTargets({&m_shadowFbo, &m_sceneFbo, &m_aoFbo, &m_aoBlurFbo, &m_pointShadowFbo, &m_glassFbo},
                   {&m_shadowDepth, &m_shadowTint, &m_shadowCacheDepth, &m_shadowCacheTint, &m_direct, &m_ambient, &m_normal, &m_depth, &m_ao, &m_aoBlur,
-                   &m_pointShadowDepth, &m_pointShadowTint, &m_glassRadiance, &m_glassTransmittance, &m_glassRefract});
+                   &m_pointShadowDepth, &m_pointShadowTint, &m_glassRadiance, &m_glassTransmittance, &m_glassRefract, &m_glassDepth});
 }
 
 // --- GPU timers ------------------------------------------------------------------
@@ -641,6 +642,7 @@ void VoxelRenderer::renderGlass(std::span<const std::unique_ptr<VoxelObject>> ob
     glClearBufferfv(GL_COLOR, 0, zero);
     glClearBufferfv(GL_COLOR, 1, one);
     glClearBufferfv(GL_COLOR, 2, zero);
+    glClearBufferfv(GL_COLOR, 3, zero); // nearest glass depth, reversed Z: 0 = none
     if (!s.seeThroughGlass || !m_glassShader.valid()) return;
 
     // No depth buffer here: the shader compares its hit against the scene depth itself.
@@ -652,6 +654,7 @@ void VoxelRenderer::renderGlass(std::span<const std::unique_ptr<VoxelObject>> ob
     glBlendFunci(0, GL_ONE, GL_ONE);
     glBlendFunci(1, GL_DST_COLOR, GL_ZERO);
     glBlendFunci(2, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glBlendEquationi(3, GL_MAX);
     glBindVertexArray(m_cubeVao);
     glEnable(GL_CULL_FACE);
     glCullFace(GL_FRONT); // back faces, one fragment per object and pixel, camera may be inside
@@ -689,6 +692,7 @@ void VoxelRenderer::renderGlass(std::span<const std::unique_ptr<VoxelObject>> ob
     if (m_terrain)
         for (const VoxelObject* o : m_terrain->lodObjects()) draw(o);
     glCullFace(GL_BACK);
+    glBlendEquationi(3, GL_FUNC_ADD);
     glDisable(GL_BLEND);
     glEnable(GL_DEPTH_TEST);
 }
@@ -778,7 +782,8 @@ void VoxelRenderer::buildLightClusters(const Camera& camera, float aspect, const
 void VoxelRenderer::ensureSceneTargets(int w, int h) {
     if (w == m_width && h == m_height && m_sceneFbo) return;
     deleteTargets({&m_sceneFbo, &m_aoFbo, &m_aoBlurFbo, &m_glassFbo},
-                  {&m_direct, &m_ambient, &m_normal, &m_depth, &m_ao, &m_aoBlur, &m_glassRadiance, &m_glassTransmittance, &m_glassRefract});
+                  {&m_direct, &m_ambient, &m_normal, &m_depth, &m_ao, &m_aoBlur, &m_glassRadiance, &m_glassTransmittance,
+                   &m_glassRefract, &m_glassDepth});
     m_width = w;
     m_height = h;
     auto makeTex = [&](unsigned& tex, GLenum format, GLenum filter) {
@@ -796,6 +801,7 @@ void VoxelRenderer::ensureSceneTargets(int w, int h) {
     makeTex(m_glassRadiance, GL_RGBA16F, GL_NEAREST);
     makeTex(m_glassTransmittance, GL_RGBA8, GL_NEAREST);
     makeTex(m_glassRefract, GL_RGBA32F, GL_NEAREST);
+    makeTex(m_glassDepth, GL_R32F, GL_NEAREST);
 
     glCreateFramebuffers(1, &m_sceneFbo);
     glNamedFramebufferTexture(m_sceneFbo, GL_COLOR_ATTACHMENT0, m_direct, 0);
@@ -809,7 +815,9 @@ void VoxelRenderer::ensureSceneTargets(int w, int h) {
     glNamedFramebufferTexture(m_glassFbo, GL_COLOR_ATTACHMENT0, m_glassRadiance, 0);
     glNamedFramebufferTexture(m_glassFbo, GL_COLOR_ATTACHMENT1, m_glassTransmittance, 0);
     glNamedFramebufferTexture(m_glassFbo, GL_COLOR_ATTACHMENT2, m_glassRefract, 0);
-    glNamedFramebufferDrawBuffers(m_glassFbo, 3, bufs);
+    glNamedFramebufferTexture(m_glassFbo, GL_COLOR_ATTACHMENT3, m_glassDepth, 0);
+    const GLenum glassBufs[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3};
+    glNamedFramebufferDrawBuffers(m_glassFbo, 4, glassBufs);
 
     m_aoScale = 0; // AO targets follow (ensureAoTargets)
 
@@ -1818,9 +1826,19 @@ void VoxelRenderer::render(std::span<const std::unique_ptr<VoxelObject>> objects
     m_prevViewProj = viewProj;
     ++m_frameIndex;
 
+    // --- 3b. Clouds (low resolution), split at the nearest glass -------------
+    // The composite puts them in order: scene, clouds behind the glass, glass, clouds in front.
+    const bool clouds = m_clouds && m_cloudSettings &&
+                        m_clouds->march(camera, aspect, s, *m_cloudSettings, m_depth, m_glassDepth, {m_width, m_height});
+
     // --- 4. Composite into the caller's framebuffer --------------------------
     glBindFramebuffer(GL_FRAMEBUFFER, GLuint(prevFbo));
     glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_CULL_FACE);
+    glBindVertexArray(m_emptyVao);
     beginTimer(kTimerComposite);
     if (m_compositeShader.valid()) {
         glBindTextureUnit(6, m_direct);
@@ -1843,6 +1861,17 @@ void VoxelRenderer::render(std::span<const std::unique_ptr<VoxelObject>> objects
         m_compositeShader.set("uSSAOEnabled", s.ssao ? 1 : 0);
         m_compositeShader.set("uShowAO", s.showAO ? 1 : 0);
         m_compositeShader.set("uAOScale", m_aoScale > 0 ? m_aoScale : 1);
+        m_compositeShader.set("uCloudsOn", clouds ? 1 : 0);
+        m_compositeShader.set("uCloudBack", 16);
+        m_compositeShader.set("uCloudFront", 17);
+        m_compositeShader.set("uCloudDist", 18);
+        if (clouds) {
+            const CloudRenderer::Image& ci = m_clouds->image();
+            glBindTextureUnit(16, ci.back);
+            glBindTextureUnit(17, ci.front);
+            glBindTextureUnit(18, ci.dist);
+            m_compositeShader.set("uCloudLowSize", glm::vec2(ci.size));
+        }
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
     endTimer();

@@ -64,9 +64,9 @@ public:
 
     void reloadShaders();
 
-    // sceneDepth: VoxelRenderer::depthTexture() (reversed Z). cloudTransmittance: the cloud
-    // renderer's low-resolution output for this frame (CloudRenderer::transmittanceTexture(), alpha =
-    // transmittance), or 0 for none. Draws into the bound framebuffer, which must be screenSize.
+    // sceneDepth: VoxelRenderer::depthTexture() (reversed Z). cloudTransmittance:
+    // CloudRenderer::transmittanceTexture() (r = transmittance), or 0 for none. Draws into the bound
+    // framebuffer, which must be screenSize.
     void render(const Camera& camera, float aspect, const VoxelRenderSettings& lighting, const LensFlareSettings& settings,
                 unsigned sceneDepth, unsigned cloudTransmittance, glm::ivec2 screenSize);
 

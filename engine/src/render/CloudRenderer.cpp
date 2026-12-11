@@ -25,8 +25,7 @@ CloudRenderer::CloudRenderer(const std::string& shaderDir)
     : m_genShader(Shader::compute(shaderDir + "/clouds_gen.comp")),
       m_brickShader(Shader::compute(shaderDir + "/clouds_bricks.comp")),
       m_lightShader(Shader::compute(shaderDir + "/clouds_light.comp")),
-      m_marchShader(shaderDir + "/fullscreen.vert", shaderDir + "/clouds.frag"),
-      m_upsampleShader(shaderDir + "/fullscreen.vert", shaderDir + "/clouds_upsample.frag") {
+      m_marchShader(shaderDir + "/fullscreen.vert", shaderDir + "/clouds.frag") {
     glCreateVertexArrays(1, &m_vao);
     glCreateQueries(GL_TIME_ELAPSED, 3, m_queries);
     glCreateBuffers(1, &m_shadowUbo);
@@ -56,8 +55,7 @@ CloudRenderer::~CloudRenderer() {
         glDeleteTextures(1, &L.light);
         glDeleteTextures(1, &L.bricks);
     }
-    glDeleteTextures(1, &m_color);
-    glDeleteTextures(1, &m_depth);
+    for (unsigned* t : {&m_back, &m_front, &m_depth, &m_trans}) glDeleteTextures(1, t);
     glDeleteFramebuffers(1, &m_fbo);
     glDeleteVertexArrays(1, &m_vao);
     glDeleteQueries(3, m_queries);
@@ -65,7 +63,7 @@ CloudRenderer::~CloudRenderer() {
 }
 
 void CloudRenderer::reloadShaders() {
-    for (Shader* s : {&m_genShader, &m_brickShader, &m_lightShader, &m_marchShader, &m_upsampleShader}) s->reload();
+    for (Shader* s : {&m_genShader, &m_brickShader, &m_lightShader, &m_marchShader}) s->reload();
     for (Layer& L : m_layers) L.genValid = L.lightValid = false; // the generator may have changed
 }
 
@@ -153,35 +151,39 @@ void CloudRenderer::prepare(const VoxelRenderSettings& lighting, const CloudSett
 
 void CloudRenderer::ensureTargets(glm::ivec2 size) {
     if (size == m_size && m_fbo) return;
-    glDeleteTextures(1, &m_color);
-    glDeleteTextures(1, &m_depth);
+    for (unsigned* t : {&m_back, &m_front, &m_depth, &m_trans}) glDeleteTextures(1, t);
     glDeleteFramebuffers(1, &m_fbo);
     m_size = size;
-    auto make = [&](unsigned& tex, GLenum fmt) {
+    auto make = [&](unsigned& tex, GLenum fmt, GLenum filter) {
         glCreateTextures(GL_TEXTURE_2D, 1, &tex);
         glTextureStorage2D(tex, 1, fmt, size.x, size.y);
-        glTextureParameteri(tex, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTextureParameteri(tex, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTextureParameteri(tex, GL_TEXTURE_MIN_FILTER, filter);
+        glTextureParameteri(tex, GL_TEXTURE_MAG_FILTER, filter);
         glTextureParameteri(tex, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTextureParameteri(tex, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     };
-    make(m_color, GL_RGBA16F);
-    make(m_depth, GL_R32F);
+    make(m_back, GL_RGBA16F, GL_NEAREST);
+    make(m_front, GL_RGBA16F, GL_NEAREST);
+    make(m_depth, GL_R32F, GL_NEAREST);
+    make(m_trans, GL_R16F, GL_LINEAR);
     glCreateFramebuffers(1, &m_fbo);
-    glNamedFramebufferTexture(m_fbo, GL_COLOR_ATTACHMENT0, m_color, 0);
+    glNamedFramebufferTexture(m_fbo, GL_COLOR_ATTACHMENT0, m_back, 0);
     glNamedFramebufferTexture(m_fbo, GL_COLOR_ATTACHMENT1, m_depth, 0);
-    const GLenum bufs[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
-    glNamedFramebufferDrawBuffers(m_fbo, 2, bufs);
+    glNamedFramebufferTexture(m_fbo, GL_COLOR_ATTACHMENT2, m_front, 0);
+    glNamedFramebufferTexture(m_fbo, GL_COLOR_ATTACHMENT3, m_trans, 0);
+    const GLenum bufs[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3};
+    glNamedFramebufferDrawBuffers(m_fbo, 4, bufs);
+    m_image = {m_back, m_front, m_depth, size};
 }
 
-void CloudRenderer::render(const Camera& camera, float aspect, const VoxelRenderSettings& ls, const CloudSettings& s,
-                           unsigned sceneDepth, glm::ivec2 screenSize) {
+bool CloudRenderer::march(const Camera& camera, float aspect, const VoxelRenderSettings& ls, const CloudSettings& s,
+                          unsigned sceneDepth, unsigned glassDepth, glm::ivec2 screenSize) {
     m_drewThisFrame = false;
     bool any = false;
     for (int i = 0; i < kCloudLayerCount; ++i) any |= s.layer(i).enabled && m_layers[i].genValid;
-    if (!s.enabled || !any || !m_marchShader.valid() || !m_upsampleShader.valid() || screenSize.x <= 0 ||
+    if (!s.enabled || !any || !m_marchShader.valid() || screenSize.x <= 0 ||
         screenSize.y <= 0)
-        return;
+        return false;
 
     // GPU timer: read the slot from 3 frames ago (never stalls), then reuse it.
     const int slot = m_querySlot;
@@ -235,7 +237,10 @@ void CloudRenderer::render(const Camera& camera, float aspect, const VoxelRender
     m_marchShader.bind();
     setLighting(m_marchShader);
     m_marchShader.set("uSceneDepth", 0);
+    m_marchShader.set("uGlassDepth", 13);
+    m_marchShader.set("uDiv", div);
     glBindTextureUnit(0, sceneDepth);
+    glBindTextureUnit(13, glassDepth);
     for (int i = 0; i < kCloudLayerCount; ++i) {
         const CloudLayerSettings& L = s.layer(i);
         const std::string n = std::to_string(i), idx = "[" + n + "]";
@@ -260,27 +265,15 @@ void CloudRenderer::render(const Camera& camera, float aspect, const VoxelRender
     glDrawArrays(GL_TRIANGLES, 0, 3);
     m_drewThisFrame = true;
 
-    // 2. Upsample and blend over the frame: dst * transmittance + cloud light.
     glBindFramebuffer(GL_FRAMEBUFFER, GLuint(prevFbo));
     glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_ONE, GL_SRC_ALPHA);
-    m_upsampleShader.bind();
-    setLighting(m_upsampleShader);
-    m_upsampleShader.set("uCloudColor", 1);
-    m_upsampleShader.set("uCloudDist", 2);
-    m_upsampleShader.set("uSceneDepth", 0);
-    m_upsampleShader.set("uLowSize", glm::vec2(low));
-    glBindTextureUnit(1, m_color);
-    glBindTextureUnit(2, m_depth);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
-
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     if (!blend) glDisable(GL_BLEND);
     if (depthTest) glEnable(GL_DEPTH_TEST);
     if (cull) glEnable(GL_CULL_FACE);
     glDepthMask(GL_TRUE);
     if (m_timerOn) glEndQuery(GL_TIME_ELAPSED);
+    return true;
 }
 
 } // namespace voxel

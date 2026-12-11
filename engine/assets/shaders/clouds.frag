@@ -2,8 +2,10 @@
 // Cloud raymarch, at low resolution. For each cloud layer the ray crosses (nearest first), walks its
 // voxel grid cell by cell (DDA, exact voxel boundaries, so the clouds are blocky), jumping over empty
 // 8x8x8 bricks, from the camera up to the scene depth, integrating light and transmittance.
-// Out: rgb = in-scattered light (HDR, premultiplied), a = transmittance; and the scene distance this
-// pixel used, for the depth-aware upsample.
+// The ray is split at the nearest glass (if any is in front of the scene): the clouds behind it and
+// those in front come out separately, so the composite can put the glass between them.
+// Out: back / front: rgb = in-scattered light (HDR, premultiplied), a = transmittance; the scene
+// distance this pixel used, for the depth-aware upsample; and the total transmittance.
 in vec2 vNdc;
 
 #include "lighting.glsl"
@@ -11,6 +13,8 @@ in vec2 vNdc;
 
 const int kLayers = 4;
 uniform sampler2D uSceneDepth; // reversed Z
+uniform sampler2D uGlassDepth; // nearest glass, reversed Z, 0 = none (full resolution)
+uniform int uDiv;              // full-resolution pixels per low-resolution pixel (each axis)
 // Per layer: density (r8, texelFetch), light (rg16f, linear; repeats in x/z for tiled layers), bricks (r8).
 uniform sampler3D uDensity0, uDensity1, uDensity2, uDensity3;
 uniform sampler3D uLight0, uLight1, uLight2, uLight3;
@@ -28,8 +32,10 @@ uniform float uAmbient;
 uniform float uSilver;
 uniform int uFaceShading;
 
-layout(location = 0) out vec4 outColor;
+layout(location = 0) out vec4 outBack;
 layout(location = 1) out float outDist;
+layout(location = 2) out vec4 outFront;
+layout(location = 3) out float outTransmittance;
 
 float fetchDensity(int l, ivec3 c) {
     switch (l) {
@@ -179,6 +185,38 @@ void marchLayer(int l, vec3 ro, vec3 rd, vec2 span, inout float T, inout vec3 li
     }
 }
 
+// Clouds along the ray between t0 and t1: rgb = light (premultiplied), a = transmittance.
+vec4 marchClouds(vec3 ro, vec3 rd, float t0, float t1) {
+    // Layers in the order the ray meets them.
+    vec2 span[kLayers];
+    int order[kLayers];
+    for (int l = 0; l < kLayers; ++l) {
+        span[l] = slab(l, ro, rd, t1);
+        span[l].x = max(span[l].x, t0);
+        order[l] = l;
+    }
+    for (int a = 1; a < kLayers; ++a)
+        for (int b = a; b > 0 && span[order[b]].x < span[order[b - 1]].x; --b) {
+            int tmp = order[b]; order[b] = order[b - 1]; order[b - 1] = tmp;
+        }
+
+    float T = 1.0;
+    vec3 light = vec3(0.0);
+    float firstHit = -1.0;
+    for (int k = 0; k < kLayers && T > 0.0; ++k) {
+        int l = order[k];
+        if (span[l].x < span[l].y) marchLayer(l, ro, rd, span[l], T, light, firstHit);
+    }
+
+    if (T < 0.999) {
+        // Aerial perspective: fog the clouds' average color at the first hit.
+        vec3 c = light / (1.0 - T);
+        c = applyFog(c, ro + rd * firstHit);
+        light = c * (1.0 - T);
+    }
+    return vec4(light, T);
+}
+
 void main() {
     vec2 uv = vNdc * 0.5 + 0.5;
     vec4 np = uInvViewProj * vec4(vNdc, 1.0, 1.0);
@@ -201,28 +239,23 @@ void main() {
     gAmbTop = mix(uHorizonColor, uSkyColor, 0.6) * 0.9;
     gAmbBottom = uHorizonColor * 0.35 + uGroundColor;
 
-    // Layers in the order the ray meets them.
-    vec2 span[kLayers];
-    int order[kLayers];
-    for (int l = 0; l < kLayers; ++l) { span[l] = slab(l, ro, rd, tMax); order[l] = l; }
-    for (int a = 1; a < kLayers; ++a)
-        for (int b = a; b > 0 && span[order[b]].x < span[order[b - 1]].x; --b) {
-            int tmp = order[b]; order[b] = order[b - 1]; order[b - 1] = tmp;
-        }
-
-    float T = 1.0;
-    vec3 light = vec3(0.0);
-    float firstHit = -1.0;
-    for (int k = 0; k < kLayers && T > 0.0; ++k) {
-        int l = order[k];
-        if (span[l].x < span[l].y) marchLayer(l, ro, rd, span[l], T, light, firstHit);
+    // Nearest glass among the full-resolution pixels this one covers (pixels without glass don't
+    // care where the split is: with no glass between, back + front = the whole ray).
+    float glassDist = -1.0;
+    float gd = 0.0;
+    ivec2 base = ivec2(gl_FragCoord.xy) * uDiv;
+    ivec2 full = textureSize(uGlassDepth, 0) - 1;
+    for (int y = 0; y < uDiv; ++y)
+        for (int x = 0; x < uDiv; ++x) gd = max(gd, texelFetch(uGlassDepth, min(base + ivec2(x, y), full), 0).r);
+    if (gd > 0.0) {
+        vec4 w = uInvViewProj * vec4(vNdc, gd, 1.0);
+        glassDist = min(length(w.xyz / w.w), tMax);
     }
 
-    if (T < 0.999) {
-        // Aerial perspective: fog the clouds' average color at the first hit.
-        vec3 c = light / (1.0 - T);
-        c = applyFog(c, ro + rd * firstHit);
-        light = c * (1.0 - T);
-    }
-    outColor = vec4(light, T);
+    vec4 front = vec4(0.0, 0.0, 0.0, 1.0), back = front;
+    if (glassDist > 0.0) front = marchClouds(ro, rd, 0.0, glassDist);
+    back = marchClouds(ro, rd, max(glassDist, 0.0), tMax);
+    outBack = back;
+    outFront = front;
+    outTransmittance = back.a * front.a;
 }

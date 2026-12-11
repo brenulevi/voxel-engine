@@ -23,6 +23,7 @@ uniform int uRefraction;
 layout(location = 0) out vec4 outRadiance;
 layout(location = 1) out vec4 outTransmittance;
 layout(location = 2) out vec4 outRefract; // xy = where to read the scene, z = glass depth, w = 1 if used
+layout(location = 3) out float outGlassDepth; // reversed Z; blended with MAX, so the nearest glass wins
 
 const float kGlassIOR = 1.5, kWaterIOR = 1.33;
 
@@ -204,6 +205,7 @@ void main() {
 
     vec3 T = vec3(1.0);
     outRefract = vec4(0.0);
+    outGlassDepth = depth;
     if (water) {
         // Water is lit and absorbs all the way from its surface to the ground seen behind it (the
         // scene depth), in this one fragment: the water of the tiles that ray goes on through adds

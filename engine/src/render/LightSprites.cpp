@@ -9,7 +9,7 @@ namespace voxel {
 
 namespace {
 constexpr int kSpriteBinding = 3; // SSBO; 0-2 are the point light buffers, 7 the fragment counters
-constexpr int kDepthUnit = 20, kGlowUnit = 21;
+constexpr int kDepthUnit = 20, kGlowUnit = 21, kCloudUnit = 23;
 
 float smoothstep01(float e0, float e1, float x) {
     float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
@@ -72,7 +72,7 @@ void LightSpriteRenderer::ensureTargets(glm::ivec2 size) {
 
 void LightSpriteRenderer::render(Pass pass, std::span<const LightSprite> sprites, const Camera& camera, float aspect,
                                  const VoxelRenderSettings& lighting, const LightSpriteSettings& st, unsigned sceneDepth,
-                                 glm::ivec2 screenSize) {
+                                 glm::ivec2 screenSize, unsigned cloudTransmittance) {
     m_drawn[pass] = 0;
     if (!st.enabled || sprites.empty() || !m_spriteShader.valid() || !m_compositeShader.valid()) return;
 
@@ -139,6 +139,10 @@ void LightSpriteRenderer::render(Pass pass, std::span<const LightSprite> sprites
     m_spriteShader.set("uFogDensity", lighting.fogDensity * st.fogPenetration);
     m_spriteShader.set("uFogFalloff", lighting.fogHeightFalloff);
     m_spriteShader.set("uSceneDepth", kDepthUnit);
+    const bool clouds = pass == kFar && cloudTransmittance != 0;
+    m_spriteShader.set("uCloudT", kCloudUnit);
+    m_spriteShader.set("uHasClouds", clouds ? 1 : 0);
+    if (clouds) glBindTextureUnit(kCloudUnit, cloudTransmittance);
     glDrawArraysInstanced(GL_TRIANGLES, 0, 6, GLsizei(m_upload.size()));
     glDisable(GL_BLEND);
 

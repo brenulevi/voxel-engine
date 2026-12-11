@@ -15,6 +15,8 @@ class Terrain;
 class ParticleSystem;
 class Camera;
 class GpuVolume;
+class CloudRenderer;
+struct CloudSettings;
 
 struct VoxelRenderSettings {
     // Sun and sky (linear HDR colors).
@@ -212,6 +214,14 @@ public:
     void setTerrain(const Terrain* terrain) { m_terrain = terrain; }
     // Voxel particles drawn with the scene (lit, shadowed, under the water and glass). Null = none.
     void setParticles(const ParticleSystem* particles) { m_particles = particles; }
+    // Clouds drawn by this renderer, inside the frame: render() raymarches them after the scene
+    // and glass, and the composite layers them in order (scene, clouds behind glass, glass, clouds
+    // in front), so glass in front of clouds (a canopy, a window) still shows. Both must outlive
+    // the renderer or be reset with nullptr. Call CloudRenderer::prepare() before render().
+    void setClouds(CloudRenderer* clouds, const CloudSettings* settings) {
+        m_clouds = clouds;
+        m_cloudSettings = settings;
+    }
 
     // Builds the CPU side of the object's first upload (occupancy bricks, emissive clusters) now,
     // on the calling thread (any thread: no GL calls), so render() only has to copy it to the GPU.
@@ -367,7 +377,9 @@ private:
     uint32_t m_frameIndex = 0;
     Shader m_ssaoTemporalShader;
     void ensureAoTargets(int scale);
-    unsigned m_glassFbo = 0, m_glassRadiance = 0, m_glassTransmittance = 0, m_glassRefract = 0;
+    unsigned m_glassFbo = 0, m_glassRadiance = 0, m_glassTransmittance = 0, m_glassRefract = 0, m_glassDepth = 0;
+    CloudRenderer* m_clouds = nullptr;
+    const CloudSettings* m_cloudSettings = nullptr;
     int m_width = 0, m_height = 0;
     glm::vec3 m_ssaoKernel[16]{};
     VoxelRenderStats m_stats;

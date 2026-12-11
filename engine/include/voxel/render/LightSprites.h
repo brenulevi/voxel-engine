@@ -40,14 +40,15 @@ struct LightSpriteSettings {
     float bloomStrength = 0.12f;
     float bloomRadius = 1.0f;   // spread of each upsample step
     float bloomFalloff = 0.6f;  // each coarser (wider) bloom level counts this much less
-    // Lights nearer than this are drawn after the clouds (so a cloud behind them doesn't cover
-    // them), farther ones before (so clouds in front hide them). Faded over the last 25%.
+    // Lights nearer than this ignore the clouds (so a cloud behind them doesn't cover them),
+    // farther ones are dimmed by the clouds in front of them. Faded over the last 25%.
     float nearSplit = 300.0f;
 };
 
 // Draws LightSprites as additive, distance-correct glowing dots with bloom. Over the frame the
-// VoxelRenderer composited (LDR), tested against its depth. Call render() twice a frame:
-// kFar right after VoxelRenderer::render, kNear after the clouds.
+// VoxelRenderer composited (LDR), tested against its depth. Call render() twice a frame after
+// VoxelRenderer::render, kFar then kNear: far lights are dimmed by the clouds in front of them
+// (cloudTransmittance), near ones are not (a cloud far behind a lamp mustn't hide it).
 class LightSpriteRenderer {
 public:
     enum Pass { kFar, kNear };
@@ -60,11 +61,12 @@ public:
 
     void reloadShaders();
 
-    // sceneDepth: VoxelRenderer::depthTexture() (reversed Z, screen size). Draws into the bound
-    // framebuffer, which must be screenSize.
+    // sceneDepth: VoxelRenderer::depthTexture() (reversed Z, screen size). cloudTransmittance:
+    // CloudRenderer::transmittanceTexture() (0 = no clouds). Draws into the bound framebuffer, which
+    // must be screenSize.
     void render(Pass pass, std::span<const LightSprite> sprites, const Camera& camera, float aspect,
                 const VoxelRenderSettings& lighting, const LightSpriteSettings& settings, unsigned sceneDepth,
-                glm::ivec2 screenSize);
+                glm::ivec2 screenSize, unsigned cloudTransmittance = 0);
 
     int spritesDrawn() const { return m_drawn[0] + m_drawn[1]; } // last frame, both passes
 

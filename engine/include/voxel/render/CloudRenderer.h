@@ -52,10 +52,12 @@ struct CloudSettings {
     const CloudLayerSettings& layer(int i) const { return const_cast<CloudSettings*>(this)->layer(i); }
 };
 
-// Draws the cloud layers over the frame the VoxelRenderer just composited. Per layer: generates the
-// voxel grid and its empty-space bricks (compute), bakes how much sunlight reaches each voxel
-// (compute, only when the sun or the clouds change), then one raymarch at low resolution against
-// the scene depth, upsampled depth-aware and blended over the current framebuffer.
+// Raymarches the cloud layers for the VoxelRenderer, which layers them into its frame
+// (VoxelRenderer::setClouds). Per layer: generates the voxel grid and its empty-space bricks
+// (compute), bakes how much sunlight reaches each voxel (compute, only when the sun or the clouds
+// change), then one raymarch at low resolution against the scene depth, split at the nearest glass:
+// the clouds behind the glass and those in front of it come out separately, so the composite can
+// put the glass between them (glass in front of clouds stays visible).
 //
 // Cloud shadows: prepare() binds uniform block 5 and textures 24..27, which lighting.glsl reads in
 // sunShadow(), so call it every frame before VoxelRenderer::render.
@@ -78,17 +80,27 @@ public:
     // Before VoxelRenderer::render: (re)bakes what changed and binds the cloud shadow data.
     void prepare(const VoxelRenderSettings& lighting, const CloudSettings& settings);
 
-    // After VoxelRenderer::render. sceneDepth: its reversed-Z depth texture (screen size). Draws into
-    // the currently bound framebuffer, which must be `screenSize`.
-    void render(const Camera& camera, float aspect, const VoxelRenderSettings& lighting, const CloudSettings& settings,
-                unsigned sceneDepth, glm::ivec2 screenSize);
+    // The low-resolution cloud image of this frame: rgb = in-scattered light (HDR, premultiplied),
+    // a = transmittance, for the clouds behind the nearest glass (all of them where there is no
+    // glass) and in front of it; the scene distance each pixel marched to; and the size.
+    struct Image {
+        unsigned back = 0, front = 0, dist = 0;
+        glm::ivec2 size{0};
+    };
 
-    // This frame's low-resolution cloud image (RGBA16F: rgb in-scattered light, a = transmittance,
-    // same screen mapping as the frame), or 0 if render() drew no clouds. For effects that need to
-    // know what the clouds hide, like the sun's lens flare.
-    unsigned transmittanceTexture() const { return m_drewThisFrame ? m_color : 0; }
+    // Called by VoxelRenderer::render (see VoxelRenderer::setClouds) after its scene and glass
+    // passes. sceneDepth and glassDepth (nearest glass, 0 = none) are reversed Z at screenSize.
+    // Returns false (and draws nothing) when there are no clouds to draw.
+    bool march(const Camera& camera, float aspect, const VoxelRenderSettings& lighting, const CloudSettings& settings,
+               unsigned sceneDepth, unsigned glassDepth, glm::ivec2 screenSize);
+    const Image& image() const { return m_image; }
 
-    float gpuMs() const { return m_gpuMs; } // last measured GPU time of render(), ms
+    // This frame's total cloud transmittance at low resolution (R16F, r = how much shows through all
+    // the clouds up to the scene, same screen mapping as the frame), or 0 if march() drew none. For
+    // effects that need to know what the clouds hide, like distant lights or the sun's lens flare.
+    unsigned transmittanceTexture() const { return m_drewThisFrame ? m_trans : 0; }
+
+    float gpuMs() const { return m_gpuMs; } // last measured GPU time of march(), ms
     void setGpuTimer(bool on) { m_timerOn = on; }
 
 private:
@@ -104,8 +116,11 @@ private:
     };
     Layer m_layers[kCloudLayerCount];
 
-    Shader m_genShader, m_brickShader, m_lightShader, m_marchShader, m_upsampleShader;
-    unsigned m_fbo = 0, m_color = 0, m_depth = 0; // low-res targets: RGBA16F (light, transmittance), R32F distance
+    Shader m_genShader, m_brickShader, m_lightShader, m_marchShader;
+    // Low-res targets: RGBA16F behind / in front of the glass (light, transmittance), R32F distance,
+    // R16F total transmittance.
+    unsigned m_fbo = 0, m_back = 0, m_front = 0, m_depth = 0, m_trans = 0;
+    Image m_image;
     glm::ivec2 m_size{0};
     unsigned m_vao = 0;
     unsigned m_shadowUbo = 0;
