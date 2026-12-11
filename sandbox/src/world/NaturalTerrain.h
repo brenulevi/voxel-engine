@@ -59,13 +59,15 @@ public:
     explicit NaturalTerrainStyle(const TerrainNoiseParams& params);
 
     // Palette indices.
-    enum : uint8_t { Grass = 1, Dirt, Stone, Sand, Snow, Bedrock, GrassDark, Asphalt, Marking, Water, Mud };
+    enum : uint8_t { Grass = 1, Dirt, Stone, Sand, Snow, Bedrock, GrassDark, Asphalt, Marking, Water, Mud,
+                     DeepFloor, FarWaterShallow, FarWaterMid, FarWaterDeep };
 
     voxel::Palette palette() const override;
     void fillColumn(const voxel::TerrainColumn& column, uint8_t* out, int depth) const override;
     uint8_t bedrock() const override { return Bedrock; }
     uint8_t fill() const override { return Stone; }
     uint8_t water() const override { return Water; }
+    uint8_t farWater(const voxel::TerrainColumn& c) const override;
     float detail(float x, float z, uint8_t paint) const override;
 
 private:

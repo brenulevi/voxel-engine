@@ -16,6 +16,7 @@ uniform mat4 uModel;
 uniform mat4 uInvModel;
 uniform sampler2D uSceneDepth;
 uniform int uTerrainRole; // 0 not terrain, 1 near tile, 2 far tile: same near/far blend as voxel.frag
+uniform float uGlassTop = -1.0; // no see-through voxel at or above this grid row (< 0: unknown)
 uniform mat4 uInvViewProj;
 uniform int uRefraction;
 
@@ -76,23 +77,35 @@ void main() {
     vec2 tb = intersectBox(ro, 1.0 / rd);
     if (tb.x > tb.y || tb.y < 0.0) discard;
 
-    // Whole box behind the scene (water under the ground, glass behind a wall): nothing to march.
+    // Above the highest see-through voxel there is nothing to find: start the ray where it comes
+    // down to that height (terrain water: its surface). Opaque voxels skipped that way are in the
+    // scene depth already, so the depth test below still hides what they cover.
+    float tStart = max(tb.x, 0.0);
+    bool jumped = false;
+    if (uGlassTop >= 0.0 && ro.y + rd.y * tStart > uGlassTop) {
+        if (rd.y >= 0.0) discard;
+        tStart = (uGlassTop - ro.y) / rd.y;
+        if (tStart > tb.y) discard;
+        jumped = true;
+    }
+
+    // Whole rest of the box behind the scene (water under the ground, glass behind a wall): nothing to march.
     {
-        vec4 e = uViewProj * (uModel * vec4(ro + rd * max(tb.x, 0.0), 1.0));
+        vec4 e = uViewProj * (uModel * vec4(ro + rd * tStart, 1.0));
         if (e.w > 0.0 && e.z / e.w < texelFetch(uSceneDepth, ivec2(gl_FragCoord.xy), 0).r) discard;
     }
 
     int maxSteps = int(uDims.x + uDims.y + uDims.z) + 2;
     ivec3 cell; vec3 nLocal; float t;
-    if (!march(ro, rd, max(tb.x, 0.0), tb.y, maxSteps, false, cell, nLocal, t)) discard;
+    if (!march(ro, rd, tStart, tb.y, maxSteps, false, cell, nLocal, t)) discard;
     uint pal = voxelAt(cell);
     if (!isGlass(pal)) discard; // an opaque voxel of this object is in front
-    if (nLocal == vec3(0.0)) nLocal = entryNormal(ro, rd);
+    if (nLocal == vec3(0.0)) nLocal = jumped ? vec3(0.0, 1.0, 0.0) : entryNormal(ro, rd);
     bool water = isWater(pal);
     // Water fills whole terrain tiles side by side: a ray that enters this tile's water through the
     // side or bottom of the box (or starts in it) comes from the water of the tile next to it, so
     // there is no surface here, only more water to look through.
-    bool continued = water && nLocal.y < 0.5 && t <= max(tb.x, 0.0) + 1e-3;
+    bool continued = water && !jumped && nLocal.y < 0.5 && t <= max(tb.x, 0.0) + 1e-3;
 
     vec3 hitWorld = (uModel * vec4(ro + rd * t, 1.0)).xyz;
     if (uTerrainRole == 1 && terrainFade(hitWorld) > ditherNoise()) discard;

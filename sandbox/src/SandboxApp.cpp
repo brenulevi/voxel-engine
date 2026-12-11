@@ -130,6 +130,10 @@ void SandboxApp::onInit() {
     // A 20 km world: the sea at its border carries on past the edge, out to the horizon.
     m_terrainSettings.farRadius = 32000.0f;
     m_terrainSettings.beyondMap = 10000.0f;
+    // Water costs: only the top 6 m of deep water are voxels, and far water (3.2 m voxels and up,
+    // about a kilometer out) is drawn opaque.
+    m_terrainSettings.maxWaterDepth = 6.0f;
+    m_terrainSettings.opaqueWaterLevel = 5;
 
     // Terrain map, flat around the origin so the test scene stands on level ground.
     m_noiseParams.flatRadius = 25.0f;
@@ -142,6 +146,8 @@ void SandboxApp::onInit() {
         m_mapCell = m_mapSize <= 512 ? 0.4f : m_mapSize <= 2048 ? 0.5f : m_mapSize <= 8192 ? 1.0f : 2.0f;
     }
     if (const char* v = std::getenv("MAP_BEYOND")) m_terrainSettings.beyondMap = float(std::atof(v)); // sea past the edge (m)
+    if (const char* v = std::getenv("WATER_MAX_DEPTH")) m_terrainSettings.maxWaterDepth = float(std::atof(v));
+    if (const char* v = std::getenv("WATER_OPAQUE_LEVEL")) m_terrainSettings.opaqueWaterLevel = std::atoi(v);
     if (const char* v = std::getenv("MAP_LOAD")) loadMap(v);
     else newMap();
 }
@@ -780,6 +786,8 @@ void SandboxApp::terrainEditorUI() {
         ImGui::SliderFloat("Voxel radius (m)", &m_terrainSettings.nearRadius, 10.0f, 120.0f, "%.0f");
         ImGui::SliderFloat("Far radius (m)", &m_terrainSettings.farRadius, 500.0f, 40000.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("Sea past the map edge (m)", &m_terrainSettings.beyondMap, 0.0f, 20000.0f, "%.0f");
+        ImGui::SliderFloat("Water voxels at most (m deep, 0 = all)", &m_terrainSettings.maxWaterDepth, 0.0f, 60.0f, "%.0f");
+        ImGui::SliderInt("Opaque water from far level (0 = never)", &m_terrainSettings.opaqueWaterLevel, 0, 10);
         ImGui::SliderFloat("Far voxel max size (px)", &m_terrainSettings.lodPixels, 0.5f, 8.0f, "%.1f");
         int colIdx = m_terrainSettings.farTileColumns <= 32 ? 0 : m_terrainSettings.farTileColumns <= 64 ? 1 : m_terrainSettings.farTileColumns <= 128 ? 2 : 3;
         if (ImGui::Combo("Far tile columns", &colIdx, "32\0" "64\0" "128\0" "256\0")) m_terrainSettings.farTileColumns = 32 << colIdx;

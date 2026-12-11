@@ -677,6 +677,7 @@ void VoxelRenderer::renderGlass(std::span<const std::unique_ptr<VoxelObject>> ob
         m_glassShader.set("uDims", glm::vec3(o->dims()));
         m_glassShader.set("uVoxelSize", o->voxelSize());
         m_glassShader.set("uTerrainRole", int(o->terrainRole));
+        m_glassShader.set("uGlassTop", o->glassTop >= 0 ? float(o->glassTop) : -1.0f);
         bindVolume(*o->m_gpu);
         glDrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_INT, nullptr);
     };
@@ -910,7 +911,7 @@ void VoxelRenderer::upload(VoxelObject& obj) {
             const Material mat = obj.palette().materials[i];
             const MaterialInfo& m = materialInfo(mat);
             params[i] = glm::u8vec4(glm::round(glm::clamp(glm::vec4(m.roughness, m.metallic, m.emissive / 10.0f,
-                                                                     mat == Material::Glass ? 1.0f : mat == Material::Water ? 0.6f : 0.0f), 0.0f, 1.0f) * 255.0f));
+                                                                     mat == Material::Glass ? 1.0f : mat == Material::Water ? 0.6f : mat == Material::WaterSurface ? 0.15f : 0.0f), 0.0f, 1.0f) * 255.0f));
         }
         glTextureSubImage2D(gpu.materialTexture, 0, 0, 0, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, params.data());
         m_stats.bytesUploaded += 2048;

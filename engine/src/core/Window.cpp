@@ -35,6 +35,14 @@ Window::Window(const WindowConfig& config) : m_vsync(config.vsync) {
     glfwWindowHint(GLFW_OPENGL_DEBUG_CONTEXT, GLFW_TRUE);
 #endif
     glfwWindowHint(GLFW_SRGB_CAPABLE, GLFW_TRUE);
+    // VOXEL_BACKGROUND=1: test and profiling runs. The window is never shown and never takes the
+    // focus, so it doesn't pop up over what you're doing. Rendering and screenshots still work
+    // (they read the back buffer). VOXEL_BACKGROUND=2: shown, but not focused or raised.
+    if (const char* b = std::getenv("VOXEL_BACKGROUND"); b && *b && *b != '0') {
+        glfwWindowHint(GLFW_FOCUSED, GLFW_FALSE);
+        glfwWindowHint(GLFW_FOCUS_ON_SHOW, GLFW_FALSE);
+        if (std::string(b) != "2") glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    }
 
     m_window = glfwCreateWindow(config.width, config.height, config.title.c_str(), nullptr, nullptr);
     if (!m_window) {

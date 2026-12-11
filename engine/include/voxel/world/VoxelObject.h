@@ -59,6 +59,9 @@ public:
     // Render hint: false when no voxel uses a see-through (glass, water) palette entry even though
     // the palette has one, so the glass passes skip the object (terrain tiles without water).
     bool mayHaveGlass = true;
+    // Render hint: no see-through voxel at or above this grid row (-1 = unknown). The see-through
+    // pass starts its rays there (terrain water: the highest water surface in the tile).
+    int glassTop = -1;
 
     // --- Grid access -----------------------------------------------------
     glm::ivec3 dims() const { return m_dims; }

@@ -20,6 +20,7 @@ constexpr MaterialInfo kMaterials[] = {
     {"stone",       2600.0f, 0.60f, 1.0f, 0.90f, 0.0f, 0.0f},
     {"bedrock",     3000.0f, 1e6f,  1.0f, 0.95f, 0.0f, 0.0f},
     {"water",       1000.0f, 1e6f,  1.0f, 0.02f, 0.0f, 0.0f},
+    {"water (far)", 1000.0f, 1e6f,  1.0f, 0.12f, 0.0f, 0.0f},
 };
 static_assert(sizeof(kMaterials) / sizeof(kMaterials[0]) == std::size_t(Material::Count));
 } // namespace

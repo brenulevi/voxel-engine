@@ -13,6 +13,26 @@ namespace voxel {
 
 TerrainGenerator::TerrainGenerator(const TerrainSettings& s, const TerrainMap& map) : m_s(s), m_map(map) {}
 
+void TerrainGenerator::sampleColumns(int W, const std::function<glm::vec2(int, int)>& pos, std::vector<float>& h,
+                                     std::vector<float>& level, std::vector<float>& raised) const {
+    const bool water = m_map.style().water() != 0;
+    h.resize(size_t(W) * W);
+    level.assign(size_t(W) * W, TerrainMap::kNoWater);
+    raised.assign(size_t(W) * W, 0.0f);
+    for (int k = 0; k < W; ++k)
+        for (int i = 0; i < W; ++i) {
+            const glm::vec2 p = pos(i, k);
+            const size_t c = size_t(k) * W + i;
+            h[c] = m_map.height(p.x, p.y);
+            if (!water) continue;
+            level[c] = m_map.waterLevel(p.x, p.y);
+            if (m_s.maxWaterDepth > 0.0f && level[c] - h[c] > m_s.maxWaterDepth) {
+                raised[c] = level[c] - m_s.maxWaterDepth - h[c];
+                h[c] += raised[c];
+            }
+        }
+}
+
 bool TerrainGenerator::inside(float x, float z) const {
     const glm::vec2 lo = m_map.minCorner() - m_s.beyondMap, hi = m_map.maxCorner() + m_s.beyondMap;
     return x >= lo.x && z >= lo.y && x <= hi.x && z <= hi.y;
@@ -26,10 +46,10 @@ VoxelObject TerrainGenerator::generateTile(glm::ivec2 tile) const {
 
     auto colX = [&](int i) { return (float(tile.x * T + i) + 0.5f) * vs; };
     auto colZ = [&](int k) { return (float(tile.y * T + k) + 0.5f) * vs; };
-    std::vector<float> hm(size_t(W) * W);
-    for (int k = 0; k < W; ++k)
-        for (int i = 0; i < W; ++i) hm[size_t(k) * W + i] = m_map.height(colX(i - 1), colZ(k - 1));
+    std::vector<float> hm, lv, raised;
+    sampleColumns(W, [&](int i, int k) { return glm::vec2(colX(i - 1), colZ(k - 1)); }, hm, lv, raised);
     auto H = [&](int i, int k) { return hm[size_t(k + 1) * W + (i + 1)]; };
+    auto at1 = [&](int i, int k) { return size_t(k + 1) * W + (i + 1); };
 
     // Column tops in absolute voxel rows: the column is solid for rows < top, and water up to
     // waterTop where the map's water is above the ground. kNone: outside the map.
@@ -45,7 +65,7 @@ VoxelObject TerrainGenerator::generateTile(glm::ivec2 tile) const {
             int t = int(std::floor(H(i, k) / vs));
             top[c] = waterTop[c] = t;
             if (waterVoxel) {
-                level[c] = m_map.waterLevel(colX(i), colZ(k));
+                level[c] = lv[at1(i, k)];
                 waterTop[c] = std::max(t, int(std::floor(level[c] / vs)));
             }
             minTop = std::min(minTop, t);
@@ -60,6 +80,7 @@ VoxelObject TerrainGenerator::generateTile(glm::ivec2 tile) const {
     const TerrainStyle& style = m_map.style();
     std::vector<uint8_t> voxels(size_t(dims.x) * dims.y * dims.z, 0), column(size_t(dims.y));
     bool anyWater = false;
+    int waterRows = 0;
     for (int k = 0; k < T; ++k)
         for (int i = 0; i < T; ++i) {
             if (top[size_t(k) * T + i] == kNone) continue;
@@ -67,7 +88,9 @@ VoxelObject TerrainGenerator::generateTile(glm::ivec2 tile) const {
             const float slope = std::max(std::abs(H(i + 1, k) - H(i - 1, k)), std::abs(H(i, k + 1) - H(i, k - 1))) / (2.0f * vs);
             const size_t c = size_t(k) * T + i;
             const int rows = top[c] - base;
-            style.fillColumn({colX(i), colZ(k), h, slope, level[c], m_map.paint(colX(i), colZ(k)), 0, vs}, column.data(), rows);
+            TerrainColumn col{colX(i), colZ(k), h, slope, level[c], m_map.paint(colX(i), colZ(k)), 0, vs};
+            col.depthBelow = raised[at1(i, k)];
+            style.fillColumn(col, column.data(), rows);
             for (int y = 0; y < rows; ++y) {
                 const int depth = rows - 1 - y; // 0 = surface voxel
                 const uint8_t v = y == 0 ? style.bedrock() : column[size_t(depth)];
@@ -76,6 +99,7 @@ VoxelObject TerrainGenerator::generateTile(glm::ivec2 tile) const {
             for (int y = rows; y < waterTop[c] - base; ++y) {
                 voxels[size_t(i) + size_t(T) * (size_t(y) + size_t(dims.y) * size_t(k))] = waterVoxel;
                 anyWater = true;
+                waterRows = std::max(waterRows, y + 1);
             }
         }
 
@@ -86,6 +110,7 @@ VoxelObject TerrainGenerator::generateTile(glm::ivec2 tile) const {
     obj.smoothNormals = m_s.smoothShading;
     obj.terrainRole = VoxelObject::TerrainRole::Near;
     obj.mayHaveGlass = anyWater;
+    obj.glassTop = anyWater ? waterRows : -1;
     obj.position = glm::vec3((float(tile.x * T) + float(T) * 0.5f) * vs, (float(base) + float(dims.y) * 0.5f) * vs,
                              (float(tile.y * T) + float(T) * 0.5f) * vs);
     return obj;
@@ -104,13 +129,13 @@ VoxelObject TerrainGenerator::generateLod(int lodLevel, glm::ivec2 coord, const 
 
     auto colX = [&](int i) { return (float(coord.x * F + i) + 0.5f) * s; };
     auto colZ = [&](int j) { return (float(coord.y * F + j) + 0.5f) * s; };
-    std::vector<float> hm(size_t(W) * W);
+    std::vector<float> hm, lv, raised;
     {
         auto lock = m_map.readLock();
-        for (int j = 0; j < W; ++j)
-            for (int i = 0; i < W; ++i) hm[size_t(j) * W + i] = m_map.height(colX(i - 1), colZ(j - 1));
+        sampleColumns(W, [&](int i, int j) { return glm::vec2(colX(i - 1), colZ(j - 1)); }, hm, lv, raised);
     }
     auto H = [&](int i, int j) { return hm[size_t(j + 1) * W + (i + 1)]; };
+    auto at1 = [&](int i, int j) { return size_t(j + 1) * W + (i + 1); };
 
     // Column tops in far-voxel rows (rounded, so the surface stays within half a voxel of the map).
     constexpr int kNone = std::numeric_limits<int>::min();
@@ -118,22 +143,22 @@ VoxelObject TerrainGenerator::generateLod(int lodLevel, glm::ivec2 coord, const 
     std::vector<int> top(size_t(F) * F, kNone), waterTop(size_t(F) * F, kNone);
     std::vector<float> level(size_t(F) * F, TerrainMap::kNoWater);
     int minTop = std::numeric_limits<int>::max(), maxTop = std::numeric_limits<int>::min();
-    {
-        auto lock = m_map.readLock();
-        for (int j = 0; j < F; ++j)
-            for (int i = 0; i < F; ++i) {
-                if (!inside(colX(i), colZ(j))) continue;
-                const size_t c = size_t(j) * F + i;
-                const int t = int(std::floor(H(i, j) / s + 0.5f));
-                top[c] = waterTop[c] = t;
-                if (waterVoxel) {
-                    level[c] = m_map.waterLevel(colX(i), colZ(j));
-                    waterTop[c] = std::max(t, int(std::floor(level[c] / s + 0.5f)));
-                }
-                minTop = std::min(minTop, t);
-                maxTop = std::max(maxTop, waterTop[c]);
+    for (int j = 0; j < F; ++j)
+        for (int i = 0; i < F; ++i) {
+            if (!inside(colX(i), colZ(j))) continue;
+            const size_t c = size_t(j) * F + i;
+            const int t = int(std::floor(H(i, j) / s + 0.5f));
+            top[c] = waterTop[c] = t;
+            if (waterVoxel) {
+                level[c] = lv[at1(i, j)];
+                waterTop[c] = std::max(t, int(std::floor(level[c] / s + 0.5f)));
+                // Big far voxels can round shallow (or depth-capped) water away: keep at least one
+                // water row over wet ground, with the floor one voxel under the surface.
+                if (waterTop[c] <= t && (raised[at1(i, j)] > 0.0f || level[c] - H(i, j) >= 0.5f * s)) top[c] = waterTop[c] - 1;
             }
-    }
+            minTop = std::min(minTop, top[c]);
+            maxTop = std::max(maxTop, waterTop[c]);
+        }
     if (maxTop == kNone) return VoxelObject(glm::ivec3(1), s); // fully outside the map
 
     // Damage can dig below the heightmap's lowest point: keep the tile closed under it.
@@ -149,8 +174,11 @@ VoxelObject TerrainGenerator::generateLod(int lodLevel, glm::ivec2 coord, const 
     auto at = [&](int x, int y, int z) -> size_t { return size_t(x) + size_t(F) * (size_t(y) + size_t(dims.y) * size_t(z)); };
 
     const TerrainStyle& style = m_map.style();
+    const Palette palette = style.palette();
+    const bool opaqueWater = m_s.opaqueWaterLevel > 0 && lodLevel >= m_s.opaqueWaterLevel;
     std::vector<uint8_t> voxels(size_t(dims.x) * dims.y * dims.z, 0), column(size_t(dims.y));
     bool anyWater = false;
+    int waterRows = 0; // rows up to the highest water surface
     {
         auto lock = m_map.readLock(); // paint
         for (int j = 0; j < F; ++j)
@@ -160,12 +188,16 @@ VoxelObject TerrainGenerator::generateLod(int lodLevel, glm::ivec2 coord, const 
                 const float slope = std::max(std::abs(H(i + 1, j) - H(i - 1, j)), std::abs(H(i, j + 1) - H(i, j - 1))) / (2.0f * s);
                 const size_t c = size_t(j) * F + i;
                 const int rows = top[c] - base;
-                style.fillColumn({colX(i), colZ(j), h, slope, level[c], m_map.paint(colX(i), colZ(j)), lodLevel, s}, column.data(), rows);
+                TerrainColumn col{colX(i), colZ(j), h, slope, level[c], m_map.paint(colX(i), colZ(j)), lodLevel, s};
+                col.depthBelow = raised[at1(i, j)];
+                style.fillColumn(col, column.data(), rows);
                 for (int y = 0; y < rows; ++y) voxels[at(i, y, j)] = column[size_t(rows - 1 - y)];
-                for (int y = rows; y < waterTop[c] - base; ++y) {
-                    voxels[at(i, y, j)] = waterVoxel;
-                    anyWater = true;
-                }
+                if (waterTop[c] - base <= rows) continue;
+                // Far enough away, water is drawn opaque (the style's far water voxel): no see-through pass.
+                const uint8_t wv = opaqueWater ? style.farWater(col) : waterVoxel;
+                for (int y = rows; y < waterTop[c] - base; ++y) voxels[at(i, y, j)] = wv;
+                anyWater = anyWater || palette.materials[wv] == Material::Water;
+                waterRows = std::max(waterRows, waterTop[c] - base);
             }
     }
 
@@ -214,6 +246,7 @@ VoxelObject TerrainGenerator::generateLod(int lodLevel, glm::ivec2 coord, const 
     obj.smoothNormals = m_s.smoothShading;
     obj.terrainRole = VoxelObject::TerrainRole::Far;
     obj.mayHaveGlass = anyWater;
+    obj.glassTop = anyWater ? waterRows : -1;
     obj.position = glm::vec3((float(coord.x * F) + float(F) * 0.5f) * s, (float(base) + float(dims.y) * 0.5f) * s,
                              (float(coord.y * F) + float(F) * 0.5f) * s);
     obj.prevPosition = obj.position;
@@ -588,6 +621,7 @@ void Terrain::refillWater(VoxelObject& o) {
                 if (o.get({x, y, z}) == 0) {
                     o.set({x, y, z}, water);
                     o.mayHaveGlass = true;
+                    if (o.glassTop >= 0) o.glassTop = std::max(o.glassTop, y + 1);
                 }
         }
 }

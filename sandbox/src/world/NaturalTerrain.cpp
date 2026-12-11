@@ -98,6 +98,11 @@ voxel::Palette NaturalTerrainStyle::palette() const {
     // the engine's water absorption.
     p.set(Water,     {34, 96, 112, 255},   Material::Water);
     p.set(Mud,       {92, 82, 66, 255},    Material::Dirt);
+    p.set(DeepFloor, {24, 44, 52, 255},    Material::Dirt);  // raised floor of deep water: reads as depth
+    // Opaque water for far tiles, roughly the color see-through water shows at that depth.
+    p.set(FarWaterShallow, {52, 142, 142, 255}, Material::WaterSurface);
+    p.set(FarWaterMid,     {36, 112, 134, 255}, Material::WaterSurface);
+    p.set(FarWaterDeep,    {30, 86, 120, 255},  Material::WaterSurface);
     return p;
 }
 
@@ -106,7 +111,13 @@ float NaturalTerrainStyle::detail(float x, float z, uint8_t paint) const {
     return m_detail.fbm(glm::vec2(x, z) / m_detailScale, 3) * 2.5f * m_detailHeight;
 }
 
+uint8_t NaturalTerrainStyle::farWater(const TerrainColumn& c) const {
+    const float depth = c.water - c.height + c.depthBelow;
+    return depth < 1.5f ? FarWaterShallow : depth < 5.0f ? FarWaterMid : FarWaterDeep;
+}
+
 uint8_t NaturalTerrainStyle::surfaceKind(const TerrainColumn& c) const {
+    if (c.depthBelow > 0.0f) return DeepFloor;
     const float x = c.x, z = c.z, h = c.height, slope = c.slope;
     switch (TerrainPaint(c.paint)) {
         case TerrainPaint::Grass: return m_variation.fbm({x / 7.0f, z / 7.0f}, 2) > 0.1f ? GrassDark : Grass;

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <glm/glm.hpp>
 #include <memory>
@@ -32,6 +33,13 @@ struct TerrainSettings {
     // Tiles are built this far (m) outside the map too, continuing its edge (heights, paint and water
     // clamp to the edge): e.g. a sea at the map's border that reaches the horizon. 0 = the map ends.
     float beyondMap = 0.0f;
+    // Water deeper than this (m) gets a raised floor: only the top maxWaterDepth meters are water
+    // voxels, solid ground under them (the style sees how far it was raised, TerrainColumn::depthBelow,
+    // and can make that floor look deep). Keeps sea tiles about as short as land ones. 0 = no limit.
+    float maxWaterDepth = 0.0f;
+    // Far tiles from this LOD level up draw water with the style's opaque farWater() voxel instead of
+    // see-through water, so the see-through pass skips them. 0 = all water stays see-through.
+    int opaqueWaterLevel = 0;
     float fadeWidth = 8.0f;       // near tiles blend into the far voxels over this band at the edge (m)
     bool smoothShading = false;   // shade terrain with the slope instead of cube faces (not cubic)
     float rebuildDelay = 0.35f;   // after an edit, wait this long (s) before rebuilding voxel tiles there
@@ -71,6 +79,10 @@ public:
 
 private:
     bool inside(float x, float z) const; // within the map, or within beyondMap of it
+    // Ground heights (sea floor raised to maxWaterDepth), water levels and how far each floor was
+    // raised, for a W x W grid of columns at pos(i, k). Caller holds the map's read lock.
+    void sampleColumns(int W, const std::function<glm::vec2(int, int)>& pos, std::vector<float>& h,
+                       std::vector<float>& level, std::vector<float>& raised) const;
     const TerrainSettings& m_s;
     const TerrainMap& m_map;
 };

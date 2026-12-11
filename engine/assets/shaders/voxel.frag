@@ -204,7 +204,22 @@ void main() {
     float ao = uAmbientOcclusion != 0 && uSmoothNormals == 0 ? voxelAO(cell, ivec3(nLocal), hitLocal) : 1.0;
 
     vec3 direct, ambient;
-    shadeSurface(albedo, roughness, metallic, glass, n, hitWorld, shadow, ao, direct, ambient);
+    if (mat.a > 0.08 && mat.a < 0.3) {
+        // Opaque far water (Material::WaterSurface): shaded like the see-through water's surface,
+        // water fresnel (F0 0.02) and a flat surface, so it matches the near water it replaces.
+        // The albedo stands for the light scattered back out of the water.
+        albedo = texelFetch(uPalette, ivec2(pal, 0), 0).rgb;
+        vec3 v = normalize(uCameraPos - hitWorld);
+        vec3 nw = nFace.y > 0.5 ? vec3(0.0, 1.0, 0.0) : n;
+        float F = 0.02 + 0.98 * pow(1.0 - max(dot(nw, v), 0.0), 5.0);
+        vec3 h = normalize(v + uSunDir);
+        float sunSpec = 400.0 / 25.13 * pow(max(dot(nw, h), 0.0), 392.0);
+        direct = (1.0 - F) * albedo * uSunColor * max(dot(nw, uSunDir), 0.0) * shadow + F * sunSpec * uSunColor * shadow;
+        ambient = (1.0 - F) * albedo * skyAmbient(nw) + F * skyColor(reflect(-v, nw)) * 0.6;
+        outNormal.a = 0.5; // composite: no distance fog, like the see-through water's own light
+    } else {
+        shadeSurface(albedo, roughness, metallic, glass, n, hitWorld, shadow, ao, direct, ambient);
+    }
     direct += albedo * emissive;
 
     vec3 tint = cascadeTint(hitWorld);
