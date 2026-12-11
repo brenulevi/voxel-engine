@@ -9,6 +9,7 @@ add_library(voxel_engine STATIC
     src/render/VoxelRenderer.cpp
     src/render/CloudRenderer.cpp
     src/render/LightSprites.cpp
+    src/render/LensFlare.cpp
     src/world/VoxelObject.cpp
     src/world/Scene.cpp
     src/world/Material.cpp

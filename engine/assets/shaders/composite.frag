@@ -12,7 +12,7 @@ uniform sampler2D uAO;
 uniform sampler2D uGlassRadiance;      // light added by glass in front of the scene
 uniform sampler2D uGlassTransmittance; // how much of the scene shows through that glass
 uniform sampler2D uGlassRefract;       // xy = refracted screen position, z = glass depth, w = valid
-uniform mat4 uInvViewProj;
+uniform mat4 uInvViewProj; // camera-relative (rotation only), see sky.frag
 uniform int uSSAOEnabled;
 uniform int uShowAO;
 uniform int uAOScale;          // AO texture resolution divisor (1 or 2)
@@ -62,7 +62,7 @@ void main() {
     float na = texture(uNormal, suv).a;
     if (na > 0.75) {
         vec4 w = uInvViewProj * vec4(suv * 2.0 - 1.0, texture(uDepth, suv).r, 1.0);
-        color = applyFog(color, w.xyz / w.w);
+        color = applyFog(color, w.xyz / w.w + uCameraPos);
     }
     color = color * texture(uGlassTransmittance, uv).rgb + texture(uGlassRadiance, uv).rgb;
     fragColor = vec4(toneMap(color), 1.0);

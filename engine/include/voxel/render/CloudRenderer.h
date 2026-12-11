@@ -83,6 +83,11 @@ public:
     void render(const Camera& camera, float aspect, const VoxelRenderSettings& lighting, const CloudSettings& settings,
                 unsigned sceneDepth, glm::ivec2 screenSize);
 
+    // This frame's low-resolution cloud image (RGBA16F: rgb in-scattered light, a = transmittance,
+    // same screen mapping as the frame), or 0 if render() drew no clouds. For effects that need to
+    // know what the clouds hide, like the sun's lens flare.
+    unsigned transmittanceTexture() const { return m_drewThisFrame ? m_color : 0; }
+
     float gpuMs() const { return m_gpuMs; } // last measured GPU time of render(), ms
     void setGpuTimer(bool on) { m_timerOn = on; }
 
@@ -105,6 +110,7 @@ private:
     unsigned m_vao = 0;
     unsigned m_shadowUbo = 0;
 
+    bool m_drewThisFrame = false;
     bool m_timerOn = false;
     unsigned m_queries[3] = {};
     bool m_queryUsed[3] = {};

@@ -4,6 +4,7 @@
 #include "voxel/core/Application.h"
 #include "voxel/render/Camera.h"
 #include "voxel/render/CloudRenderer.h"
+#include "voxel/render/LensFlare.h"
 #include "voxel/render/LightSprites.h"
 #include "voxel/render/Shader.h"
 #include "voxel/render/VoxelRenderer.h"
@@ -11,6 +12,7 @@
 #include "vehicles/NavLights.h"
 #include "world/Effects.h"
 #include "world/RunwayLights.h"
+#include "world/SunFlare.h"
 #include "world/Weather.h"
 #include "voxel/world/Scene.h"
 #include "voxel/world/Terrain.h"
@@ -131,6 +133,10 @@ private:
     // navigation lights. Each frame's sprites and point lights are gathered in onRender.
     std::unique_ptr<voxel::LightSpriteRenderer> m_lightSprites;
     voxel::LightSpriteSettings m_lightSpriteSettings;
+    // The sun's lens flare (engine renderer, the game's look: world/SunFlare.h).
+    std::unique_ptr<voxel::LensFlareRenderer> m_lensFlare;
+    voxel::LensFlareSettings m_lensFlareSettings;
+    void lensFlareUi();
     voxel::ParticleSystem m_particles; // voxel spray, splashes, debris, smoke (drawn by the renderer)
     game::Effects m_effects;           // where the game throws them
     game::RunwayLights m_runwayLights;

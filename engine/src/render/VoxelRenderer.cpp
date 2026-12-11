@@ -1497,6 +1497,8 @@ void VoxelRenderer::render(std::span<const std::unique_ptr<VoxelObject>> objects
     glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
     const glm::mat4 proj = camera.projection(aspect), view = camera.view();
     const glm::mat4 viewProj = proj * view;
+    // Unprojection without the camera's translation: precise far from the origin (sky, fog).
+    const glm::mat4 invViewProjRel = glm::inverse(proj * glm::mat4(glm::mat3(view)));
     glBindTextureUnit(2, m_shadowDepth);
     glBindTextureUnit(9, m_pointShadowDepth);
     glBindTextureUnit(10, m_shadowTint);
@@ -1735,7 +1737,7 @@ void VoxelRenderer::render(std::span<const std::unique_ptr<VoxelObject>> objects
         glDepthFunc(GL_GEQUAL); // at the far plane: only where nothing else was drawn
         m_skyShader.bind();
         setLightingUniforms(m_skyShader, s, camera);
-        m_skyShader.set("uInvViewProj", glm::inverse(viewProj));
+        m_skyShader.set("uInvViewProj", invViewProjRel);
         glDrawArrays(GL_TRIANGLES, 0, 3);
         glDepthFunc(GL_GREATER);
     }
@@ -1837,7 +1839,7 @@ void VoxelRenderer::render(std::span<const std::unique_ptr<VoxelObject>> objects
         m_compositeShader.set("uGlassTransmittance", 13);
         glBindTextureUnit(14, m_glassRefract);
         m_compositeShader.set("uGlassRefract", 14);
-        m_compositeShader.set("uInvViewProj", glm::inverse(viewProj));
+        m_compositeShader.set("uInvViewProj", invViewProjRel);
         m_compositeShader.set("uSSAOEnabled", s.ssao ? 1 : 0);
         m_compositeShader.set("uShowAO", s.showAO ? 1 : 0);
         m_compositeShader.set("uAOScale", m_aoScale > 0 ? m_aoScale : 1);

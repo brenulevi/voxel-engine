@@ -5,6 +5,7 @@ add_library(game STATIC
     src/vehicles/NavLights.cpp
     src/world/RunwayLights.cpp
     src/world/Weather.cpp
+    src/world/SunFlare.cpp
     src/world/NaturalTerrain.cpp
     src/world/WorldLayout.cpp
     src/world/Effects.cpp

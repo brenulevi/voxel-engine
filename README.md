@@ -317,6 +317,25 @@ light enough to see across the map and thinner from high up.
 Limits: no undo yet, damage isn't saved in the map file, and dynamic objects resting
 on ground you are brushing can drop until the tiles are rebuilt.
 
+## Sun lens flare
+
+`LensFlareRenderer` (`render/LensFlare.h`) draws a lens flare for the sun over the finished frame,
+after the clouds. A tiny pass measures how much of the sun is visible: it samples the scene depth
+over a small disc around the sun (hills and the airplane hide it, a half-hidden sun gives half a
+flare) and multiplies in the clouds' transmittance at the sun (`CloudRenderer::transmittanceTexture()`),
+then eases toward the new value over `responseTime`, all on the GPU (no readback). The flare also
+fades as the sun nears the edge of the screen or the horizon, and with the sun's brightness (none
+at night).
+
+The look is a list of `FlareElement`s: glow, starburst, anamorphic streak and rainbow halo on the
+sun, and ghosts (discs, rings, aperture polygons with a chromatic fringe) along the line from the
+sun through the screen center, plus a faint veiling glare. The engine has a default list; the
+sandbox's own is `game::sunLensFlare()` (sandbox/src/world/SunFlare.cpp), tunable in the debug
+panel's "Sun lens flare" section.
+
+The sky and the fog unproject the view without the camera's translation, so the sun stays steady
+(and round) far from the world origin.
+
 ## Clouds
 
 `CloudRenderer` draws three layers of voxel clouds over the frame: stratus (a low sheet, off by default),

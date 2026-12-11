@@ -176,6 +176,7 @@ void CloudRenderer::ensureTargets(glm::ivec2 size) {
 
 void CloudRenderer::render(const Camera& camera, float aspect, const VoxelRenderSettings& ls, const CloudSettings& s,
                            unsigned sceneDepth, glm::ivec2 screenSize) {
+    m_drewThisFrame = false;
     bool any = false;
     for (int i = 0; i < kCloudLayerCount; ++i) any |= s.layer(i).enabled && m_layers[i].genValid;
     if (!s.enabled || !any || !m_marchShader.valid() || !m_upsampleShader.valid() || screenSize.x <= 0 ||
@@ -257,6 +258,7 @@ void CloudRenderer::render(const Camera& camera, float aspect, const VoxelRender
     m_marchShader.set("uSilver", s.silverLining);
     m_marchShader.set("uFaceShading", s.faceShading ? 1 : 0);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+    m_drewThisFrame = true;
 
     // 2. Upsample and blend over the frame: dst * transmittance + cloud light.
     glBindFramebuffer(GL_FRAMEBUFFER, GLuint(prevFbo));

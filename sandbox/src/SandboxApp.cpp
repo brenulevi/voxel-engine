@@ -121,6 +121,8 @@ void SandboxApp::onInit() {
     m_cloudRenderer = std::make_unique<voxel::CloudRenderer>(engineAssetPath("shaders"));
     game::applyWeather(m_cloudSettings, m_weather); // the storm sits at the map center (the world origin)
     m_lightSprites = std::make_unique<voxel::LightSpriteRenderer>(engineAssetPath("shaders"));
+    m_lensFlare = std::make_unique<voxel::LensFlareRenderer>(engineAssetPath("shaders"));
+    m_lensFlareSettings = game::sunLensFlare();
     m_scene = std::make_unique<voxel::Scene>();
     m_scene->particles = &m_particles;
     m_voxelRenderer->setParticles(&m_particles);
@@ -221,6 +223,7 @@ void SandboxApp::onShutdown() {
     m_scene.reset(); // free GPU volumes and bodies while the context is alive
     m_cloudRenderer.reset();
     m_lightSprites.reset();
+    m_lensFlare.reset();
     m_voxelRenderer.reset();
 }
 
@@ -606,6 +609,7 @@ void SandboxApp::reloadShaders() {
     m_voxelRenderer->reloadShaders();
     m_cloudRenderer->reloadShaders();
     m_lightSprites->reloadShaders();
+    m_lensFlare->reloadShaders();
     voxel::log::info("Shaders reloaded");
 }
 
@@ -1357,6 +1361,8 @@ void SandboxApp::onRender(double alpha) {
                             m_voxelRenderer->depthTexture(), window().framebufferSize());
     m_lightSprites->render(voxel::LightSpriteRenderer::kNear, m_frameSprites, m_camera, window().aspectRatio(),
                            m_renderSettings, m_lightSpriteSettings, m_voxelRenderer->depthTexture(), window().framebufferSize());
+    m_lensFlare->render(m_camera, window().aspectRatio(), m_renderSettings, m_lensFlareSettings,
+                        m_voxelRenderer->depthTexture(), m_cloudRenderer->transmittanceTexture(), window().framebufferSize());
     m_cpuRenderMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
     m_frameRow.renderMs = m_cpuRenderMs;
     m_frameRow.render = m_voxelRenderer->stats();
@@ -1531,6 +1537,7 @@ void SandboxApp::onImGui() {
 
     cloudsUi();
     lightsUi();
+    lensFlareUi();
 
     ImGui::SeparatorText("Point lights");
     bool night = m_night;
@@ -1668,6 +1675,36 @@ void SandboxApp::lightsUi() {
     ImGui::SliderFloat("Bloom radius", &l.bloomRadius, 0.5f, 3.0f);
     ImGui::SliderFloat("Bloom falloff", &l.bloomFalloff, 0.1f, 1.0f);
     ImGui::SliderFloat("After-cloud distance (m)", &l.nearSplit, 10.0f, 3000.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
+}
+
+void SandboxApp::lensFlareUi() {
+    ImGui::SeparatorText("Sun lens flare");
+    voxel::LensFlareSettings& f = m_lensFlareSettings;
+    ImGui::Checkbox("Lens flare", &f.enabled);
+    ImGui::SameLine();
+    ImGui::Text("elements: %d", m_lensFlare->elementsDrawn());
+    ImGui::SliderFloat("Flare intensity", &f.intensity, 0.0f, 4.0f);
+    ImGui::SliderFloat("Veiling glare", &f.glare, 0.0f, 0.3f);
+    ImGui::SliderFloat("Glare falloff", &f.glareFalloff, 0.0f, 8.0f);
+    ImGui::SliderFloat("Chromatic fringe", &f.chromatic, 0.0f, 1.5f);
+    ImGui::SliderFloat("Occlusion radius", &f.occlusionRadius, 0.002f, 0.05f, "%.3f");
+    ImGui::SliderFloat("Response time (s)", &f.responseTime, 0.0f, 0.5f);
+    ImGui::SliderFloat("Edge fade start", &f.edgeFade, 0.0f, 1.0f);
+    if (ImGui::TreeNode("Elements")) {
+        static const char* kShapes[] = {"Glow", "Disc", "Ring", "Polygon", "Starburst", "Streak", "Halo"};
+        for (size_t i = 0; i < f.elements.size(); ++i) {
+            voxel::FlareElement& e = f.elements[i];
+            ImGui::PushID(int(i));
+            ImGui::Text("%zu %s", i, kShapes[std::clamp(int(e.shape), 0, 6)]);
+            ImGui::SliderFloat("position", &e.position, -0.5f, 2.0f);
+            ImGui::SliderFloat("size", &e.size, 0.002f, 0.8f, "%.3f", ImGuiSliderFlags_Logarithmic);
+            ImGui::SliderFloat("intensity", &e.intensity, 0.0f, 1.0f);
+            ImGui::ColorEdit3("color", &e.color.x);
+            ImGui::PopID();
+        }
+        if (ImGui::Button("Reset look")) f = game::sunLensFlare();
+        ImGui::TreePop();
+    }
 }
 
 void SandboxApp::cloudsUi() {
