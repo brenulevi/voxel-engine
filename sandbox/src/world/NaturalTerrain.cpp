@@ -1,4 +1,6 @@
 #include "world/NaturalTerrain.h"
+#include "world/WorldLayout.h"
+#include "voxel/core/Log.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -22,7 +24,9 @@ float smoothstep(float a, float b, float x) {
 template <class P, class F> void forEachNoiseFloat(P& p, F&& f) {
     for (auto* v : {&p.baseHeight, &p.warp, &p.continentalScale, &p.continentalHeight, &p.hillScale, &p.hillHeight,
                     &p.bumpScale, &p.bumpHeight, &p.mountainScale, &p.mountainHeight, &p.mountainStart,
-                    &p.mountainFull, &p.flatRadius, &p.flatBlend, &p.detailScale, &p.detailHeight})
+                    &p.mountainFull, &p.flatRadius, &p.flatBlend, &p.detailScale, &p.detailHeight, &p.landLift,
+                    &p.seaLevel, &p.oceanWidth, &p.coastNoise, &p.seaDepth, &p.lakeCount, &p.lakeRadius, &p.lakeDepth,
+                    &p.riverArea, &p.riverWidth})
         f(*v);
 }
 
@@ -61,7 +65,7 @@ float noiseHeight(const TerrainNoiseParams& s, const Noise2D& n, glm::vec2 p) {
     const float mask = smoothstep(s.mountainStart, s.mountainFull, continental);
     const float ridge = n.ridged(q / s.mountainScale, 5);
     const float mountains = ridge * std::sqrt(ridge) * s.mountainHeight * mask;
-    float h = s.baseHeight + continental * s.continentalHeight + hills + bumps + mountains;
+    float h = s.baseHeight + s.landLift + continental * s.continentalHeight + hills + bumps + mountains;
     if (s.flatRadius > 0.0f) h *= smoothstep(s.flatRadius, s.flatRadius + s.flatBlend, glm::length(p));
     return h;
 }
@@ -90,6 +94,10 @@ voxel::Palette NaturalTerrainStyle::palette() const {
     p.set(Bedrock,   {42, 40, 38, 255},    Material::Bedrock);
     p.set(Asphalt,   {58, 60, 62, 255},    Material::Stone);
     p.set(Marking,   {226, 226, 220, 255}, Material::Stone);
+    // Water's color is what it scatters back (deep water's own color); how clear it is comes from
+    // the engine's water absorption.
+    p.set(Water,     {34, 96, 112, 255},   Material::Water);
+    p.set(Mud,       {92, 82, 66, 255},    Material::Dirt);
     return p;
 }
 
@@ -111,6 +119,8 @@ uint8_t NaturalTerrainStyle::surfaceKind(const TerrainColumn& c) const {
         default: break; // Auto
     }
     if (slope > 1.1f) return Stone;                 // cliffs
+    if (c.water > h) return c.water - h < 1.5f ? Sand : Mud; // under water: sandy shallows, muddy bottom
+    if (c.water > h - 1.2f) return Sand;            // beaches and river banks
     if (h > 45.0f + m_variation.perlin({x / 40.0f, z / 40.0f}) * 6.0f) return slope < 0.8f ? Snow : Stone;
     if (h > 34.0f && slope > 0.6f) return Stone;    // rocky high ground
     if (h < -3.0f) return Sand;                     // low basins
@@ -119,7 +129,7 @@ uint8_t NaturalTerrainStyle::surfaceKind(const TerrainColumn& c) const {
 
 void NaturalTerrainStyle::fillColumn(const TerrainColumn& c, uint8_t* out, int depth) const {
     const uint8_t surf = surfaceKind(c);
-    const uint8_t under = (surf == Sand) ? Sand : (surf == Stone || surf == Snow || surf >= Asphalt) ? Stone : Dirt;
+    const uint8_t under = (surf == Sand) ? Sand : (surf == Stone || surf == Snow || surf == Asphalt || surf == Marking) ? Stone : Dirt;
     if (c.lodLevel == 0) {
         // Near tiles: the surface voxel, 4 voxels of what's under it (snow two deep), then stone.
         for (int d = 0; d < depth; ++d) {
@@ -138,7 +148,10 @@ void NaturalTerrainStyle::fillColumn(const TerrainColumn& c, uint8_t* out, int d
 
 void generateNaturalTerrain(TerrainMap& map, const TerrainNoiseParams& params, std::atomic<float>* progress) {
     const Noise2D n(params.seed);
-    map.generate([&](glm::vec2 p) { return noiseHeight(params, n, p); }, progress);
+    const WorldLayout world(params, map.minCorner(), map.maxCorner(), [&](glm::vec2 p) { return noiseHeight(params, n, p); });
+    map.generate([&](glm::vec2 p) { return world.height(p); }, progress);
+    map.generateWater([&](glm::vec2 p) { return world.waterLevel(p); });
+    voxel::log::info("terrain: world layout with ", world.riverCount(), " rivers, ", world.lakeCount(), " lakes");
     map.setUserData(serialize(params));
     map.setStyle(std::make_shared<NaturalTerrainStyle>(params));
 }
@@ -193,14 +206,17 @@ Runway findRunwaySite(const TerrainMap& map, glm::vec2 around, float length, flo
             if (!map.contains(start.x, start.y) || !map.contains(start.x + dir.x * length, start.y + dir.y * length)) continue;
             float sum = 0.0f, sum2 = 0.0f;
             int n = 0;
+            bool wet = false;
             for (float u = 0.0f; u <= length; u += 8.0f)
                 for (float v : {-width * 0.5f, 0.0f, width * 0.5f}) {
                     const glm::vec2 p = start + dir * u + side * v;
                     const float h = map.baseHeight(p.x, p.y);
+                    wet = wet || map.waterLevel(p.x, p.y) > h - 1.0f;
                     sum += h;
                     sum2 += h * h;
                     ++n;
                 }
+            if (wet) continue;
             const float mean = sum / float(n), var = std::max(sum2 / float(n) - mean * mean, 0.0f);
             const float score = var + std::abs(mean) * 0.5f; // prefer flat, and low (it's near the start area)
             if (score < bestScore) {

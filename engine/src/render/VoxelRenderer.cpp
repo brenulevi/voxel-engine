@@ -341,7 +341,7 @@ GpuVolume::EmissiveCluster scanEmissive(const VoxelObject& obj, int chunk, bool 
 std::array<uint8_t, 256> occupancyBits(const Palette& pal) {
     std::array<uint8_t, 256> bits;
     bits[0] = 0;
-    for (size_t i = 1; i < 256; ++i) bits[i] = pal.materials[i] == Material::Glass ? 1 : 3;
+    for (size_t i = 1; i < 256; ++i) bits[i] = pal.materials[i] == Material::Glass || pal.materials[i] == Material::Water ? 1 : 3;
     return bits;
 }
 
@@ -484,11 +484,16 @@ void VoxelRenderer::gatherLights(std::span<const std::unique_ptr<VoxelObject>> o
 // against pass 0 without writing depth, and multiplies the light color that made it through the
 // glass into the tint target, which was cleared to white.
 namespace {
+// Glass or water: see-through voxels, drawn by the glass pass.
 bool hasGlass(const VoxelObject& o) {
+    if (!o.mayHaveGlass) return false;
     for (size_t i = 1; i < 256; ++i)
-        if (o.palette().materials[i] == Material::Glass) return true;
+        if (o.palette().materials[i] == Material::Glass || o.palette().materials[i] == Material::Water) return true;
     return false;
 }
+// Objects drawn in the colored-shadow pass: those with glass. Terrain water is left out: it would
+// put most of the terrain through the pass again for a barely visible tint on the bottom.
+bool castsTint(const VoxelObject& o) { return o.terrainRole == VoxelObject::TerrainRole::None && hasGlass(o); }
 void bindVolume(const GpuVolume& g) {
     glBindTextureUnit(0, g.voxelTexture);
     glBindTextureUnit(1, g.paletteTexture);
@@ -608,10 +613,12 @@ void VoxelRenderer::renderPointShadows(std::span<const std::unique_ptr<VoxelObje
             for (int pass = 0; pass < 2; ++pass) {
                 setShadowPass(m_pointShadowShader, pass);
                 for (const Item* it : inFace) {
-                    if (pass == 1 && (!m_glassTint || !hasGlass(*it->o))) continue;
+                    if (pass == 1 && (!m_glassTint || !castsTint(*it->o))) continue;
                     m_pointShadowShader.set("uModel", it->model);
                     m_pointShadowShader.set("uInvModel", glm::inverse(it->model));
                     m_pointShadowShader.set("uDims", glm::vec3(it->o->dims()));
+                    m_pointShadowShader.set("uVoxelSize", it->o->voxelSize());
+                    m_pointShadowShader.set("uShadowOpaqueOnly", it->o->terrainRole != VoxelObject::TerrainRole::None ? 1 : 0);
                     bindVolume(*it->o->m_gpu);
                     glDrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_INT, nullptr);
                     if (pass == 0) ++m_stats.pointShadowDraws;
@@ -635,12 +642,13 @@ void VoxelRenderer::renderGlass(std::span<const std::unique_ptr<VoxelObject>> ob
 
     // No depth buffer here: the shader compares its hit against the scene depth itself.
     // Radiance adds up and transmittance multiplies, so overlapping glass needs no sorting.
-    // The refraction target isn't blended: where glass objects overlap, the last one drawn wins.
+    // Refraction: where glass objects overlap, the last one drawn wins; one that writes w = 0 (water
+    // seen through from the next terrain tile, glass without refraction) leaves it as it was.
     glDisable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
     glBlendFunci(0, GL_ONE, GL_ONE);
     glBlendFunci(1, GL_DST_COLOR, GL_ZERO);
-    glDisablei(GL_BLEND, 2);
+    glBlendFunci(2, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glBindVertexArray(m_cubeVao);
     glEnable(GL_CULL_FACE);
     glCullFace(GL_FRONT); // back faces, one fragment per object and pixel, camera may be inside
@@ -654,17 +662,28 @@ void VoxelRenderer::renderGlass(std::span<const std::unique_ptr<VoxelObject>> ob
     m_glassShader.set("uSceneDepth", 4);
     m_glassShader.set("uInvViewProj", glm::inverse(viewProj));
     m_glassShader.set("uRefraction", s.glassRefraction ? 1 : 0);
+    setTerrainFadeUniforms(m_glassShader);
     glBindTextureUnit(4, m_depth);
-    for (const auto& o : objects) {
-        if (o->solidCount() == 0 || !o->m_gpu || !hasGlass(*o)) continue;
+    glBindTextureUnit(15, m_tileMask);
+    const auto planes = frustumPlanes(viewProj, true);
+    auto draw = [&](const VoxelObject* o) {
+        if (o->solidCount() == 0 || !o->m_gpu || !hasGlass(*o)) return;
         const glm::mat4 model = o->interpolatedLocalToWorld(alpha);
+        const glm::vec3 center = glm::vec3(model * glm::vec4(glm::vec3(o->dims()) * 0.5f, 1.0f));
+        if (!sphereVisible(planes, center, glm::length(o->worldSize()) * 0.5f)) return;
+        if (s.cullHiddenFarTerrain && o->terrainRole == VoxelObject::TerrainRole::Far && farTileHidden(*o, model)) return;
         m_glassShader.set("uModel", model);
         m_glassShader.set("uInvModel", glm::inverse(model));
         m_glassShader.set("uDims", glm::vec3(o->dims()));
         m_glassShader.set("uVoxelSize", o->voxelSize());
+        m_glassShader.set("uTerrainRole", int(o->terrainRole));
         bindVolume(*o->m_gpu);
         glDrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_INT, nullptr);
-    }
+    };
+    for (const auto& o : objects) draw(o.get());
+    // Far terrain tiles aren't in the scene: their water is drawn here too.
+    if (m_terrain)
+        for (const VoxelObject* o : m_terrain->lodObjects()) draw(o);
     glCullFace(GL_BACK);
     glDisable(GL_BLEND);
     glEnable(GL_DEPTH_TEST);
@@ -891,7 +910,7 @@ void VoxelRenderer::upload(VoxelObject& obj) {
             const Material mat = obj.palette().materials[i];
             const MaterialInfo& m = materialInfo(mat);
             params[i] = glm::u8vec4(glm::round(glm::clamp(glm::vec4(m.roughness, m.metallic, m.emissive / 10.0f,
-                                                                     mat == Material::Glass ? 1.0f : 0.0f), 0.0f, 1.0f) * 255.0f));
+                                                                     mat == Material::Glass ? 1.0f : mat == Material::Water ? 0.6f : 0.0f), 0.0f, 1.0f) * 255.0f));
         }
         glTextureSubImage2D(gpu.materialTexture, 0, 0, 0, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, params.data());
         m_stats.bytesUploaded += 2048;
@@ -1103,6 +1122,8 @@ void VoxelRenderer::renderShadows(std::span<VoxelObject* const> objects, const C
         const glm::mat4 model = o->interpolatedLocalToWorld(alpha);
         sh.set("uModel", model);
         sh.set("uDims", glm::vec3(o->dims()));
+        sh.set("uVoxelSize", o->voxelSize());
+        sh.set("uShadowOpaqueOnly", o->terrainRole != VoxelObject::TerrainRole::None ? 1 : 0);
         sh.set("uLightDirLocal", glm::normalize(glm::mat3(glm::inverse(model)) * -sunDir));
         sh.set("uCasterOffset", coarseShadows && c > 0 && farUnderNear[i] ? s.coarseShadowBias : 0.0f);
         bindVolume(*o->m_gpu);
@@ -1116,7 +1137,7 @@ void VoxelRenderer::renderShadows(std::span<VoxelObject* const> objects, const C
         for (int pass = 0; pass < 2; ++pass) {
             setShadowPass(sh, pass);
             for (size_t i : list) {
-                if (pass == 1 && (!m_glassTint || !hasGlass(*objects[i]))) continue;
+                if (pass == 1 && (!m_glassTint || !castsTint(*objects[i]))) continue;
                 drawCaster(i, c, pass);
             }
         }
@@ -1541,6 +1562,7 @@ void VoxelRenderer::render(std::span<const std::unique_ptr<VoxelObject>> objects
             sh.set("uVoxelSize", o->voxelSize());
             sh.set("uSmoothNormals", o->smoothNormals ? 1 : 0);
             sh.set("uTerrainRole", int(o->terrainRole));
+            sh.set("uShadowOpaqueOnly", o->terrainRole != VoxelObject::TerrainRole::None ? 1 : 0);
             bindVolume(*o->m_gpu);
             glDrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_INT, nullptr);
             ++m_stats.objectsDrawn;

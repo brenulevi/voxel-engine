@@ -1,5 +1,6 @@
 #pragma once
 #include "voxel/world/TerrainStyle.h"
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <atomic>
@@ -18,6 +19,12 @@ namespace voxel {
 // usually "pick from height and slope"). How it looks comes from its TerrainStyle (the game's).
 // The map is centered on the world origin. This is the authored data a game ships in .terrain
 // files; Terrain turns it into voxels and meshes around the camera.
+//
+// Water (lakes, rivers, sea) is a second, coarser layer: the height of the water surface, one sample
+// every kWaterStep height cells, or none. Where the surface is above the ground, Terrain fills the
+// columns with water voxels up to it (the style says which voxel). The surface may slope (rivers);
+// what is water and what is land is decided by the fine heightmap against it, so shores are as
+// detailed as the ground. How the water is laid out is up to the game (generateWater).
 //
 // Heights are stored as 16-bit values in steps of 1/32 m (range about -1024..+1024 m), so a
 // sample costs 3 bytes with its paint: an 8 x 8 km map at 1 m is about 200 MB in memory.
@@ -43,6 +50,12 @@ public:
     float height(float x, float z) const;
     float baseHeight(float x, float z) const; // without the detail
     uint8_t paint(float x, float z) const;
+    // Water surface height at a world position, or kNoWater where the map has none. Outside the map
+    // it continues the edge, like the heights. Where it is below height(), there is no water.
+    float waterLevel(float x, float z) const;
+    // Depth of water over the ground here (0 = dry).
+    float waterDepth(float x, float z) const { return std::max(waterLevel(x, z) - height(x, z), 0.0f); }
+    bool hasWater() const { return m_waterAny; }
 
     // The game's look for this map (palette, column materials, fine detail). Set it before the map
     // is streamed (Terrain reads it from worker threads); null = the plain default style.
@@ -59,6 +72,12 @@ public:
     // on all CPU cores, so heightAt must be thread-safe. Big maps take seconds: run it on a worker
     // thread and read `progress` (0..1) for a bar.
     void generate(const std::function<float(glm::vec2)>& heightAt, std::atomic<float>* progress = nullptr);
+    // Replaces the water layer: levelAt(world x, z) gives the water surface there, or kNoWater for
+    // none. Sampled every kWaterStep cells (all cores, so it must be thread-safe). Clear with nullptr.
+    void generateWater(const std::function<float(glm::vec2)>& levelAt);
+    glm::ivec2 waterSamples() const { return m_waterSamples; }
+    float waterCellSize() const { return m_cell * float(kWaterStep); }
+
     // Game data saved with the map (e.g. the generator settings it was made with), up to 4 KB.
     const std::vector<uint8_t>& userData() const { return m_userData; }
     void setUserData(std::vector<uint8_t> data) { m_userData = std::move(data); }
@@ -67,6 +86,8 @@ public:
     static constexpr float kMinHeight = -32768.0f * kHeightStep;
     static constexpr float kMaxHeight = 32767.0f * kHeightStep;
     static constexpr int kMaxSamples = 16385; // per side
+    static constexpr int kWaterStep = 4;      // height cells per water cell
+    static constexpr float kNoWater = -1e30f;
     // Memory a map of this size takes, in bytes.
     static size_t memoryFor(glm::vec2 sizeMeters, float cellSize);
 
@@ -93,7 +114,7 @@ public:
 
     // --- Files ---------------------------------------------------------------------
     // Heights are delta-coded, so a smooth 8 x 8 km map at 1 m is roughly 70-100 MB on disk.
-    // load() also reads version 1 files (float heights). Safe to call from a worker thread.
+    // load() also reads version 1 files (float heights) and version 2 files (no water). Safe to call from a worker thread.
     bool save(const std::string& path) const;
     static std::optional<TerrainMap> load(const std::string& path, std::atomic<float>* progress = nullptr);
 
@@ -114,6 +135,10 @@ private:
     std::vector<uint16_t> m_heights;
     std::vector<uint8_t> m_paint;
     std::vector<uint8_t> m_userData;
+    glm::ivec2 m_waterSamples{0};
+    std::vector<uint16_t> m_water; // 0 = no water, else encode(level)
+    bool m_waterAny = false;
+    void resetWater();
     std::shared_ptr<const TerrainStyle> m_style;
     std::vector<Rect> m_dirty;
     uint64_t m_revision = 0;

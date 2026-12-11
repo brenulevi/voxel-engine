@@ -126,14 +126,24 @@ void SandboxApp::onInit() {
     m_camera.position = {-6.0f, 5.0f, 14.0f};
     m_camera.yaw = glm::radians(-25.0f);
     m_camera.pitch = glm::radians(-12.0f);
-    m_camera.farPlane = 20000.0f; // see across big terrain maps (depth is reversed Z, so this is cheap)
+    m_camera.farPlane = 40000.0f; // see across big terrain maps (depth is reversed Z, so this is cheap)
+    // A 20 km world: the sea at its border carries on past the edge, out to the horizon.
+    m_terrainSettings.farRadius = 32000.0f;
+    m_terrainSettings.beyondMap = 10000.0f;
 
     // Terrain map, flat around the origin so the test scene stands on level ground.
     m_noiseParams.flatRadius = 25.0f;
     std::snprintf(m_mapPath, sizeof(m_mapPath), "%s", assetPath("maps/test.terrain").c_str());
     readProfileEnv();
     buildScene(); // on the flat test ground until the map is ready
-    newMap();
+    // MAP_LOAD=path.terrain starts on a saved map instead of a new one; MAP_SIZE=meters sizes new ones.
+    if (const char* v = std::getenv("MAP_SIZE")) {
+        m_mapSize = std::max(256, std::atoi(v));
+        m_mapCell = m_mapSize <= 512 ? 0.4f : m_mapSize <= 2048 ? 0.5f : m_mapSize <= 8192 ? 1.0f : 2.0f;
+    }
+    if (const char* v = std::getenv("MAP_BEYOND")) m_terrainSettings.beyondMap = float(std::atof(v)); // sea past the edge (m)
+    if (const char* v = std::getenv("MAP_LOAD")) loadMap(v);
+    else newMap();
 }
 
 void SandboxApp::newMap() {
@@ -725,12 +735,12 @@ void SandboxApp::terrainEditorUI() {
 
     // New map from noise.
     if (ImGui::CollapsingHeader("New map from noise")) {
-        static const int kSizes[] = {256, 512, 1024, 2048, 4096, 8192};
+        static const int kSizes[] = {256, 512, 1024, 2048, 4096, 8192, 20000};
         int sizeIdx = 0;
-        while (sizeIdx < 5 && kSizes[sizeIdx] < m_mapSize) ++sizeIdx;
-        if (ImGui::Combo("Map size (m)", &sizeIdx, "256\0" "512\0" "1024\0" "2048\0" "4096\0" "8192\0")) {
+        while (sizeIdx < 6 && kSizes[sizeIdx] < m_mapSize) ++sizeIdx;
+        if (ImGui::Combo("Map size (m)", &sizeIdx, "256\0" "512\0" "1024\0" "2048\0" "4096\0" "8192\0" "20000\0")) {
             m_mapSize = kSizes[sizeIdx];
-            m_mapCell = m_mapSize <= 512 ? 0.4f : m_mapSize <= 2048 ? 0.5f : 1.0f;
+            m_mapCell = m_mapSize <= 512 ? 0.4f : m_mapSize <= 2048 ? 0.5f : m_mapSize <= 8192 ? 1.0f : 2.0f;
         }
         ImGui::SliderFloat("Sample spacing (m)", &m_mapCell, 0.25f, 4.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
         ImGui::TextDisabled("Memory: %.0f MB", double(voxel::TerrainMap::memoryFor(glm::vec2(float(m_mapSize)), m_mapCell)) / 1048576.0);
@@ -752,13 +762,24 @@ void SandboxApp::terrainEditorUI() {
         ImGui::SliderFloat("Flat radius", &n.flatRadius, 0.0f, 200.0f);
         ImGui::SliderFloat("Detail height", &n.detailHeight, 0.0f, 2.0f);
         ImGui::SliderFloat("Detail scale", &n.detailScale, 1.0f, 30.0f);
+        ImGui::SeparatorText("Water");
+        ImGui::SliderFloat("Land lift", &n.landLift, -20.0f, 40.0f);
+        ImGui::SliderFloat("Sea width (m)", &n.oceanWidth, 0.0f, 4000.0f, "%.0f");
+        ImGui::SliderFloat("Coastline wander (m)", &n.coastNoise, 0.0f, 2000.0f, "%.0f");
+        ImGui::SliderFloat("Sea depth (m)", &n.seaDepth, 2.0f, 200.0f, "%.0f");
+        ImGui::SliderFloat("Lake basins", &n.lakeCount, 0.0f, 16.0f, "%.0f");
+        ImGui::SliderFloat("Lake radius (m)", &n.lakeRadius, 100.0f, 1500.0f, "%.0f");
+        ImGui::SliderFloat("Lake depth (m)", &n.lakeDepth, 2.0f, 60.0f, "%.0f");
+        ImGui::SliderFloat("River from area (km2, 0 = none)", &n.riverArea, 0.0f, 40.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("River width at source (m)", &n.riverWidth, 3.0f, 40.0f, "%.0f");
         ImGui::BeginDisabled(m_mapJob.valid());
         if (ImGui::Button("Generate new map (replaces the current one)")) newMap();
         ImGui::EndDisabled();
     }
     if (ImGui::CollapsingHeader("Streaming")) {
         ImGui::SliderFloat("Voxel radius (m)", &m_terrainSettings.nearRadius, 10.0f, 120.0f, "%.0f");
-        ImGui::SliderFloat("Far radius (m)", &m_terrainSettings.farRadius, 500.0f, 20000.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("Far radius (m)", &m_terrainSettings.farRadius, 500.0f, 40000.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("Sea past the map edge (m)", &m_terrainSettings.beyondMap, 0.0f, 20000.0f, "%.0f");
         ImGui::SliderFloat("Far voxel max size (px)", &m_terrainSettings.lodPixels, 0.5f, 8.0f, "%.1f");
         int colIdx = m_terrainSettings.farTileColumns <= 32 ? 0 : m_terrainSettings.farTileColumns <= 64 ? 1 : m_terrainSettings.farTileColumns <= 128 ? 2 : 3;
         if (ImGui::Combo("Far tile columns", &colIdx, "32\0" "64\0" "128\0" "256\0")) m_terrainSettings.farTileColumns = 32 << colIdx;

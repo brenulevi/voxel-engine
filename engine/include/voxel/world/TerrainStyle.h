@@ -9,6 +9,7 @@ struct TerrainColumn {
     float x = 0.0f, z = 0.0f; // world position of the column center
     float height = 0.0f;      // ground height (m), detail included
     float slope = 0.0f;       // rise over run, steepest of the two axes
+    float water = -1e30f;     // water surface here (m); water covers the column only if above height
     uint8_t paint = 0;        // the map's paint value here (its meaning is the game's)
     int lodLevel = 0;         // 0 = near (destructible) tile, 1+ = far tile with voxels 2^level bigger
     float voxelSize = 0.1f;   // edge of one voxel in this tile (m)
@@ -26,6 +27,9 @@ public:
     // Voxels of one column from the surface down: out[0] is the surface voxel, out[d] the voxel
     // d below it, for d < depth. Called once per column.
     virtual void fillColumn(const TerrainColumn& column, uint8_t* out, int depth) const;
+    // Voxel value for water (a palette entry with Material::Water), filling columns from the ground up
+    // to the map's water surface. 0 = this style draws no water.
+    virtual uint8_t water() const { return 0; }
     // The unbreakable bottom row of near tiles.
     virtual uint8_t bedrock() const { return 2; }
     // Solid ground below a damaged near tile, when far tiles carve its damage in.

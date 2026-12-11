@@ -9,12 +9,13 @@ in vec3 vLocalPos;
 
 #include "voxel_common.glsl"
 #include "lighting.glsl"
+#include "surface.glsl"
 
 uniform mat4 uViewProj;
 uniform mat4 uModel;
 uniform mat4 uInvModel;
-uniform float uVoxelSize;
 uniform sampler2D uSceneDepth;
+uniform int uTerrainRole; // 0 not terrain, 1 near tile, 2 far tile: same near/far blend as voxel.frag
 uniform mat4 uInvViewProj;
 uniform int uRefraction;
 
@@ -22,13 +23,13 @@ layout(location = 0) out vec4 outRadiance;
 layout(location = 1) out vec4 outTransmittance;
 layout(location = 2) out vec4 outRefract; // xy = where to read the scene, z = glass depth, w = 1 if used
 
-const float kGlassIOR = 1.5;
+const float kGlassIOR = 1.5, kWaterIOR = 1.33;
 
 // Follows a ray that has just entered glass at p (grid space) through the glass voxels, bending it
 // with Snell's law where it leaves. Rays that hit a face too steeply reflect back inside (total
 // internal reflection) and keep going, up to a few times. Multiplies T by the absorption along the
 // way. Returns where the ray ends up and its direction; hitOpaque if it ran into an opaque voxel.
-void traceThroughGlass(vec3 p, vec3 d, int maxSteps, inout vec3 T, out vec3 outP, out vec3 outD, out bool hitOpaque) {
+void traceThroughGlass(vec3 p, vec3 d, int maxSteps, float ior, inout vec3 T, out vec3 outP, out vec3 outD, out bool hitOpaque) {
     hitOpaque = false;
     for (int bounce = 0; bounce < 4; ++bounce) {
         d = safeDir(d);
@@ -43,7 +44,7 @@ void traceThroughGlass(vec3 p, vec3 d, int maxSteps, inout vec3 T, out vec3 outP
             int axis = (tMax.x < tMax.y && tMax.x < tMax.z) ? 0 : (tMax.y < tMax.z ? 1 : 2);
             float tExit = tMax[axis];
             uint v = voxelAt(cell);
-            if (v != 0u && isGlass(v)) T *= pow(glassTransmittance(v), vec3(max(tExit - t, 0.0)));
+            if (v != 0u && isGlass(v)) T *= seeThroughTransmittance(v, tExit - t);
             ivec3 next = cell;
             next[axis] += stp[axis];
             uint nv = insideGrid(next) ? voxelAt(next) : 0u;
@@ -56,7 +57,7 @@ void traceThroughGlass(vec3 p, vec3 d, int maxSteps, inout vec3 T, out vec3 outP
             if (nv != 0u) { outP = exitP; outD = d; hitOpaque = true; return; }
             vec3 nOut = vec3(0.0);
             nOut[axis] = -float(stp[axis]);              // face normal, against the ray
-            vec3 r = refract(d, nOut, kGlassIOR);        // glass -> air
+            vec3 r = refract(d, nOut, ior);              // glass -> air
             if (dot(r, r) > 0.0) { outP = exitP; outD = r; return; }
             d = reflect(d, nOut);                         // total internal reflection
             p = exitP;
@@ -75,27 +76,60 @@ void main() {
     vec2 tb = intersectBox(ro, 1.0 / rd);
     if (tb.x > tb.y || tb.y < 0.0) discard;
 
+    // Whole box behind the scene (water under the ground, glass behind a wall): nothing to march.
+    {
+        vec4 e = uViewProj * (uModel * vec4(ro + rd * max(tb.x, 0.0), 1.0));
+        if (e.w > 0.0 && e.z / e.w < texelFetch(uSceneDepth, ivec2(gl_FragCoord.xy), 0).r) discard;
+    }
+
     int maxSteps = int(uDims.x + uDims.y + uDims.z) + 2;
     ivec3 cell; vec3 nLocal; float t;
     if (!march(ro, rd, max(tb.x, 0.0), tb.y, maxSteps, false, cell, nLocal, t)) discard;
     uint pal = voxelAt(cell);
     if (!isGlass(pal)) discard; // an opaque voxel of this object is in front
     if (nLocal == vec3(0.0)) nLocal = entryNormal(ro, rd);
+    bool water = isWater(pal);
+    // Water fills whole terrain tiles side by side: a ray that enters this tile's water through the
+    // side or bottom of the box (or starts in it) comes from the water of the tile next to it, so
+    // there is no surface here, only more water to look through.
+    bool continued = water && nLocal.y < 0.5 && t <= max(tb.x, 0.0) + 1e-3;
 
     vec3 hitWorld = (uModel * vec4(ro + rd * t, 1.0)).xyz;
+    if (uTerrainRole == 1 && terrainFade(hitWorld) > ditherNoise()) discard;
+    if (uTerrainRole == 2 && hiddenUnderNearTerrain(hitWorld)) discard;
     vec4 clip = uViewProj * vec4(hitWorld, 1.0);
     float depth = clip.z / clip.w; // reversed Z: bigger is nearer
     if (depth <= texelFetch(uSceneDepth, ivec2(gl_FragCoord.xy), 0).r) discard; // behind other geometry
 
     vec3 T = vec3(1.0);
     outRefract = vec4(0.0);
-    if (uRefraction != 0) {
+    if (water) {
+        // Water is lit and absorbs all the way from its surface to the ground seen behind it (the
+        // scene depth), in this one fragment: the water of the tiles that ray goes on through adds
+        // nothing (it would show their edges), and the view is bent at the surface by as far as
+        // that ground is.
+        if (continued) discard;
+        float sceneDepth = texelFetch(uSceneDepth, ivec2(gl_FragCoord.xy), 0).r;
+        vec4 sw = uInvViewProj * vec4(clip.xy / clip.w, sceneDepth, 1.0);
+        float through = sceneDepth <= 0.0 ? 1e4 : length(sw.xyz / sw.w - hitWorld);
+        T = exp(-kWaterExtinction * min(through, 1e4));
+        if (uRefraction != 0) {
+            float dist = min(through, 50.0);
+            vec3 dWorld = normalize(mat3(uModel) * rd), nWorld = normalize(mat3(uModel) * nLocal);
+            vec3 bent = refract(dWorld, nWorld, 1.0 / kWaterIOR);
+            vec4 tc = uViewProj * vec4(hitWorld + bent * dist, 1.0);
+            vec2 uv = tc.xy / tc.w * 0.5 + 0.5;
+            // Only where the bent view still lands on screen.
+            if (tc.w > 0.0 && all(greaterThan(uv, vec2(0.002))) && all(lessThan(uv, vec2(0.998)))) outRefract = vec4(uv, depth, 1.0);
+        }
+    } else if (uRefraction != 0 && uTerrainRole != 2) {
         // Bend the ray into the glass, follow it out, and find where it meets the scene behind.
         vec3 hitLocal = ro + rd * t;
-        vec3 inDir = refract(rd, nLocal, 1.0 / kGlassIOR);
+        float ior = water ? kWaterIOR : kGlassIOR;
+        vec3 inDir = refract(rd, nLocal, 1.0 / ior);
         vec3 exitLocal, exitDir;
         bool hitOpaque;
-        traceThroughGlass(hitLocal, inDir, maxSteps, T, exitLocal, exitDir, hitOpaque);
+        traceThroughGlass(hitLocal, inDir, maxSteps, ior, T, exitLocal, exitDir, hitOpaque);
         vec3 exitWorld = (uModel * vec4(exitLocal, 1.0)).xyz;
         vec3 target = exitWorld;
         if (!hitOpaque) {
@@ -124,6 +158,7 @@ void main() {
     // Fresnel: glass reflects ~4% head-on and nearly everything at grazing angles.
     // (0.08 head-on instead of the physical 0.04, so windows read as glass at a glance.)
     float F = 0.08 + 0.92 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
+    if (water) F = continued ? 0.0 : 0.02 + 0.98 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
 
     float ndl = max(dot(n, uSunDir), 0.0);
     vec3 shadow = ndl > 0.0 ? sunShadow(hitWorld + n * (uVoxelSize * 0.25), n) : vec3(0.0);
@@ -132,9 +167,19 @@ void main() {
 
     vec3 radiance = F * skyColor(reflect(-v, n));               // sky reflection
     radiance += F * spec * uSunColor * ndl * shadow;             // sun highlight
-    vec3 haze = albedo * 0.04;                                   // a little scattering in the glass
-    radiance += haze * (uSunColor * ndl * shadow + skyAmbient(n));
-    radiance += pointLighting(hitWorld, n, v, haze, vec3(0.04), shininess);
+    if (water) {
+        // Light scattered back out of the water: what it absorbed, in the water's color. Shallow
+        // water shows the ground under it, deep water its own color.
+        if (continued) radiance = vec3(0.0);
+        vec3 up = vec3(0.0, 1.0, 0.0);
+        float sun = max(uSunDir.y, 0.0);
+        vec3 lit = uSunColor * sun * 0.6 * (continued ? vec3(1.0) : shadow) + skyAmbient(up);
+        radiance += (1.0 - F) * (vec3(1.0) - T) * albedo * lit;
+    } else {
+        vec3 haze = albedo * 0.04;                               // a little scattering in the glass
+        radiance += haze * (uSunColor * ndl * shadow + skyAmbient(n));
+        radiance += pointLighting(hitWorld, n, v, haze, vec3(0.04), shininess);
+    }
 
     vec3 tint = cascadeTint(hitWorld);
     outRadiance = vec4(radiance * tint, 1.0);

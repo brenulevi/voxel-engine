@@ -16,12 +16,20 @@ TerrainMap::TerrainMap(glm::vec2 sizeMeters, float cellSize)
       m_cell(cellSize),
       m_heights(size_t(m_samples.x) * size_t(m_samples.y), encode(0.0f)),
       m_paint(m_heights.size(), uint8_t(0)) {
+    resetWater();
     markDirty(minCorner(), maxCorner());
+}
+
+void TerrainMap::resetWater() {
+    m_waterSamples = (m_samples - 1 + kWaterStep - 1) / kWaterStep + 1;
+    m_water.clear();
+    m_waterAny = false;
 }
 
 TerrainMap::TerrainMap(TerrainMap&& o) noexcept
     : m_samples(o.m_samples), m_cell(o.m_cell), m_heights(std::move(o.m_heights)), m_paint(std::move(o.m_paint)),
-      m_userData(std::move(o.m_userData)), m_style(std::move(o.m_style)), m_dirty(std::move(o.m_dirty)), m_revision(o.m_revision) {}
+      m_userData(std::move(o.m_userData)), m_waterSamples(o.m_waterSamples), m_water(std::move(o.m_water)),
+      m_waterAny(o.m_waterAny), m_style(std::move(o.m_style)), m_dirty(std::move(o.m_dirty)), m_revision(o.m_revision) {}
 
 TerrainMap& TerrainMap::operator=(TerrainMap&& o) noexcept {
     if (this != &o) {
@@ -31,6 +39,9 @@ TerrainMap& TerrainMap::operator=(TerrainMap&& o) noexcept {
         m_heights = std::move(o.m_heights);
         m_paint = std::move(o.m_paint);
         m_userData = std::move(o.m_userData);
+        m_waterSamples = o.m_waterSamples;
+        m_water = std::move(o.m_water);
+        m_waterAny = o.m_waterAny;
         m_style = std::move(o.m_style);
         m_dirty = std::move(o.m_dirty);
         m_revision = o.m_revision + 1;
@@ -79,6 +90,56 @@ uint8_t TerrainMap::paint(float x, float z) const {
     const glm::vec2 g = glm::round((glm::vec2(x, z) - minCorner()) / m_cell);
     const glm::ivec2 c = glm::clamp(glm::ivec2(g), glm::ivec2(0), m_samples - 1);
     return m_paint[size_t(c.y) * size_t(m_samples.x) + size_t(c.x)];
+}
+
+float TerrainMap::waterLevel(float x, float z) const {
+    if (!m_waterAny) return kNoWater;
+    const float wc = waterCellSize();
+    const glm::vec2 c = glm::clamp((glm::vec2(x, z) - minCorner()) / wc, glm::vec2(0.0f), glm::vec2(m_waterSamples - 1));
+    const int i = std::min(int(c.x), m_waterSamples.x - 2), k = std::min(int(c.y), m_waterSamples.y - 2);
+    const float fx = c.x - float(i), fz = c.y - float(k);
+    const size_t W = size_t(m_waterSamples.x);
+    const uint16_t q[4] = {m_water[size_t(k) * W + size_t(i)], m_water[size_t(k) * W + size_t(i + 1)],
+                           m_water[size_t(k + 1) * W + size_t(i)], m_water[size_t(k + 1) * W + size_t(i + 1)]};
+    const float w[4] = {(1 - fx) * (1 - fz), fx * (1 - fz), (1 - fx) * fz, fx * fz};
+    // Bilinear over the corners that have water (renormalized), so the surface doesn't sag toward
+    // dry corners along a shore.
+    float sum = 0.0f, wsum = 0.0f;
+    for (int n = 0; n < 4; ++n)
+        if (q[n]) {
+            sum += decode(q[n]) * (w[n] + 1e-6f);
+            wsum += w[n] + 1e-6f;
+        }
+    return wsum > 0.0f ? sum / wsum : kNoWater;
+}
+
+void TerrainMap::generateWater(const std::function<float(glm::vec2)>& levelAt) {
+    std::unique_lock lock(m_mutex);
+    resetWater();
+    if (levelAt) {
+        const size_t W = size_t(m_waterSamples.x);
+        m_water.assign(W * size_t(m_waterSamples.y), 0);
+        const glm::vec2 lo = minCorner();
+        const float wc = waterCellSize();
+        const int threads = std::max(1, int(std::thread::hardware_concurrency()));
+        std::vector<std::future<bool>> jobs;
+        for (int t = 0; t < threads; ++t)
+            jobs.push_back(std::async(std::launch::async, [&, t] {
+                bool any = false;
+                for (int k = t; k < m_waterSamples.y; k += threads)
+                    for (int i = 0; i < m_waterSamples.x; ++i) {
+                        const float l = levelAt(lo + glm::vec2(float(i), float(k)) * wc);
+                        if (l <= kNoWater * 0.5f) continue;
+                        m_water[size_t(k) * W + size_t(i)] = std::max<uint16_t>(encode(l), 1);
+                        any = true;
+                    }
+                return any;
+            }));
+        for (auto& j : jobs) m_waterAny = j.get() || m_waterAny;
+        if (!m_waterAny) m_water.clear();
+    }
+    lock.unlock();
+    markDirty(minCorner(), maxCorner());
 }
 
 std::optional<glm::vec3> TerrainMap::raycast(glm::vec3 origin, glm::vec3 dir, float maxDistance) const {
@@ -213,10 +274,15 @@ std::vector<TerrainMap::Rect> TerrainMap::takeDirty() { return std::exchange(m_d
 //   version 2: heights as 16-bit steps of 1/32 m (value - 32768), each stored as the
 //              difference from the sample to its left (the first of a row: from the sample
 //              above), zigzag + LEB128 varint coded; paint as runs of (u8 value, varint count).
+//   version 3: then u8 hasWater; if 1, the water layer (waterSamples, derived from the size) coded
+//              like the heights, with 0 = no water.
 //   version 1: f32 heights[], u8 paint[].
 
 namespace {
-constexpr uint32_t kVersion = 2;
+constexpr uint32_t kVersion = 3;
+
+// Delta + zigzag + varint coding of a row-major uint16 grid (see the format above).
+void putGrid(std::ofstream& f, const uint16_t* data, size_t W, size_t H);
 template <class T> void put(std::ofstream& f, const T& v) { f.write(reinterpret_cast<const char*>(&v), sizeof(T)); }
 template <class T> bool get(std::ifstream& f, T& v) { return bool(f.read(reinterpret_cast<char*>(&v), sizeof(T))); }
 
@@ -257,6 +323,36 @@ struct Reader {
     }
 };
 
+void putGrid(std::ofstream& f, const uint16_t* data, size_t W, size_t H) {
+    std::vector<uint8_t> out;
+    out.reserve(W * 2 + 16);
+    for (size_t k = 0; k < H; ++k) {
+        out.clear();
+        const uint16_t* row = data + k * W;
+        int prev = k == 0 ? 32768 : int(data[(k - 1) * W]);
+        for (size_t i = 0; i < W; ++i) {
+            const int d = int(row[i]) - prev;
+            putVarint(out, uint32_t((d << 1) ^ (d >> 31)));
+            prev = row[i];
+        }
+        f.write(reinterpret_cast<const char*>(out.data()), std::streamsize(out.size()));
+    }
+}
+
+bool readGrid(Reader& r, uint16_t* data, size_t W, size_t H, std::atomic<float>* progress) {
+    for (size_t k = 0; k < H; ++k) {
+        int prev = k == 0 ? 32768 : int(data[(k - 1) * W]);
+        for (size_t i = 0; i < W; ++i) {
+            uint32_t z;
+            if (!r.varint(z)) return false;
+            prev += int(z >> 1) ^ -int(z & 1);
+            data[k * W + i] = uint16_t(prev);
+        }
+        if (progress && (k & 63) == 0) progress->store(0.9f * float(k + 1) / float(H), std::memory_order_relaxed);
+    }
+    return true;
+}
+
 } // namespace
 
 bool TerrainMap::save(const std::string& path) const {
@@ -275,21 +371,8 @@ bool TerrainMap::save(const std::string& path) const {
     put(f, bytes);
     f.write(reinterpret_cast<const char*>(m_userData.data()), std::streamsize(bytes));
 
-    const size_t W = size_t(m_samples.x);
+    putGrid(f, m_heights.data(), size_t(m_samples.x), size_t(m_samples.y));
     std::vector<uint8_t> out;
-    out.reserve(W * 2 + 16);
-    for (size_t k = 0; k < size_t(m_samples.y); ++k) {
-        out.clear();
-        const uint16_t* row = &m_heights[k * W];
-        int prev = k == 0 ? 32768 : int(m_heights[(k - 1) * W]);
-        for (size_t i = 0; i < W; ++i) {
-            const int d = int(row[i]) - prev;
-            putVarint(out, uint32_t((d << 1) ^ (d >> 31)));
-            prev = row[i];
-        }
-        f.write(reinterpret_cast<const char*>(out.data()), std::streamsize(out.size()));
-    }
-    out.clear();
     for (size_t i = 0; i < m_paint.size();) {
         size_t run = 1;
         while (i + run < m_paint.size() && m_paint[i + run] == m_paint[i] && run < 0xFFFFFFFFu) ++run;
@@ -302,6 +385,8 @@ bool TerrainMap::save(const std::string& path) const {
         }
     }
     f.write(reinterpret_cast<const char*>(out.data()), std::streamsize(out.size()));
+    put(f, uint8_t(m_waterAny ? 1 : 0));
+    if (m_waterAny) putGrid(f, m_water.data(), size_t(m_waterSamples.x), size_t(m_waterSamples.y));
     if (!f) {
         log::error("terrain: write failed for ", path);
         return false;
@@ -334,6 +419,7 @@ std::optional<TerrainMap> TerrainMap::load(const std::string& path, std::atomic<
 
     TerrainMap map(glm::vec2(float(sx - 1), float(sz - 1)) * cell, cell);
     map.m_samples = {sx, sz};
+    map.resetWater();
     const size_t W = size_t(sx), count = size_t(sx) * size_t(sz);
     map.m_heights.assign(count, encode(0.0f));
     map.m_paint.assign(count, 0);
@@ -349,22 +435,21 @@ std::optional<TerrainMap> TerrainMap::load(const std::string& path, std::atomic<
         ok = ok && bool(f.read(reinterpret_cast<char*>(map.m_paint.data()), std::streamsize(count)));
     } else {
         Reader r{f, {}, 0};
-        for (size_t k = 0; k < size_t(sz) && ok; ++k) {
-            int prev = k == 0 ? 32768 : int(map.m_heights[(k - 1) * W]);
-            for (size_t i = 0; i < W; ++i) {
-                uint32_t z;
-                if (!r.varint(z)) { ok = false; break; }
-                prev += int(z >> 1) ^ -int(z & 1);
-                map.m_heights[k * W + i] = uint16_t(prev);
-            }
-            if (progress && (k & 63) == 0) progress->store(0.9f * float(k + 1) / float(sz), std::memory_order_relaxed);
-        }
+        ok = readGrid(r, map.m_heights.data(), W, size_t(sz), progress);
         for (size_t i = 0; i < count && ok;) {
             uint8_t v;
             uint32_t run;
             if (!r.byte(v) || !r.varint(run) || run == 0 || run > count - i) { ok = false; break; }
             std::fill_n(map.m_paint.begin() + std::ptrdiff_t(i), run, v);
             i += run;
+        }
+        uint8_t hasWater = 0;
+        if (ok && version >= 3) ok = r.byte(hasWater);
+        if (ok && hasWater) {
+            const size_t ww = size_t(map.m_waterSamples.x), wh = size_t(map.m_waterSamples.y);
+            map.m_water.assign(ww * wh, 0);
+            ok = readGrid(r, map.m_water.data(), ww, wh, nullptr);
+            map.m_waterAny = ok;
         }
     }
     if (!ok) {

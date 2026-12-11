@@ -2,7 +2,8 @@
 uniform usampler3D uVoxels;  // palette index per voxel, 0 = empty
 uniform vec3 uDims;
 uniform sampler2D uPalette;   // 256x1, sRGB -> linear on fetch
-uniform sampler2D uMaterials; // 256x1: roughness, metallic, emissive / 10, glass
+uniform sampler2D uMaterials; // 256x1: roughness, metallic, emissive / 10, see-through (1 glass, 0.6 water)
+uniform float uVoxelSize;     // edge of one voxel (m)
 // Coarse occupancy for empty-space skipping (see GpuVolume): a texel of level l covers a
 // (4 << l)^3 brick of voxels; bit 0 = the brick holds any voxel, bit 1 = an opaque one.
 layout(binding = 16) uniform usampler3D uOccupancy;
@@ -20,8 +21,14 @@ uint voxelAt(ivec3 c) {
     return texelFetch(uVoxels, c, 0).r;
 }
 
+// See-through voxel: glass or water. Both are skipped by the opaque pass and drawn by the glass pass.
 bool isGlass(uint v) {
-    return texelFetch(uMaterials, ivec2(int(v), 0), 0).a > 0.5;
+    return texelFetch(uMaterials, ivec2(int(v), 0), 0).a > 0.3;
+}
+
+bool isWater(uint v) {
+    float a = texelFetch(uMaterials, ivec2(int(v), 0), 0).a;
+    return a > 0.3 && a < 0.8;
 }
 
 // Solid for ambient occlusion: glass doesn't darken its neighbours.
@@ -142,9 +149,19 @@ vec3 glassTransmittance(uint v) {
     return mix(vec3(1.0), hue, 0.3) * 0.97;
 }
 
+// Water absorbs per meter, red first: clear in the shallows, blue-green, then dark when deep.
+const vec3 kWaterExtinction = vec3(0.38, 0.085, 0.06);
+
+// Light let through by `len` voxel-lengths of the see-through voxel v.
+vec3 seeThroughTransmittance(uint v, float len) {
+    if (isWater(v)) return exp(-kWaterExtinction * (max(len, 0.0) * uVoxelSize));
+    return pow(glassTransmittance(v), vec3(max(len, 0.0)));
+}
+
 // Shadow ray: passes through glass (multiplying T by its transmittance) and stops at the first
 // opaque voxel. Returns true when blocked, with t = where the opaque voxel was entered.
 // glassT = where the first glass voxel was entered, or -1 if the ray met no glass.
+uniform int uShadowOpaqueOnly = 0; // 1: see-through voxels cast no tint, and their bricks are skipped (terrain water)
 bool marchShadow(vec3 ro, vec3 rd, float tStart, float tEnd, int maxSteps,
                  inout vec3 T, out float t, out float glassT) {
     vec3 invD = 1.0 / rd;
@@ -160,7 +177,7 @@ bool marchShadow(vec3 ro, vec3 rd, float tStart, float tEnd, int maxSteps,
 
     for (int i = 0; i < maxSteps; ++i) {
         if (skip && (cell >> 2) != brick) {
-            int bs = emptyBrickSize(cell, kOccAny); // glass bricks are walked (they tint the light)
+            int bs = emptyBrickSize(cell, uShadowOpaqueOnly != 0 ? kOccOpaque : kOccAny); // glass bricks are walked (they tint the light)
             if (bs > 0) {
                 vec3 axis;
                 skipBrick(ro, rd, invD, tDelta, stp, bs, cell, tMax, t, axis);
@@ -172,11 +189,13 @@ bool marchShadow(vec3 ro, vec3 rd, float tStart, float tEnd, int maxSteps,
         uint v = voxelAt(cell);
         if (v != 0u) {
             if (!isGlass(v)) return true;
+        }
+        if (v != 0u && uShadowOpaqueOnly == 0) {
             if (glassT < 0.0) glassT = t;
             // Weight by the distance travelled inside this voxel, so a slanted ray through a pane
             // gets the same tint wherever it crosses voxel boundaries.
             float tExit = min(min(tMax.x, tMax.y), tMax.z);
-            T *= pow(glassTransmittance(v), vec3(max(tExit - t, 0.0)));
+            T *= seeThroughTransmittance(v, tExit - t);
         }
         if (tMax.x < tMax.y && tMax.x < tMax.z) { t = tMax.x; tMax.x += tDelta.x; cell.x += stp.x; }
         else if (tMax.y < tMax.z)               { t = tMax.y; tMax.y += tDelta.y; cell.y += stp.y; }

@@ -29,7 +29,6 @@ int gSteps = 0;
 uniform mat4 uViewProj;
 uniform mat4 uModel;
 uniform mat4 uInvModel;
-uniform float uVoxelSize;
 uniform int uSelfShadows;
 uniform int uAmbientOcclusion;
 uniform int uShowNormals;
@@ -185,7 +184,7 @@ void main() {
     vec3 albedo = texelFetch(uPalette, ivec2(pal, 0), 0).rgb;
     vec4 mat = texelFetch(uMaterials, ivec2(pal, 0), 0);
     float roughness = max(mat.r, 0.04), metallic = mat.g, emissive = mat.b * 10.0;
-    bool glass = mat.a > 0.5;
+    bool glass = mat.a > 0.3;
     albedo *= 0.92 + 0.16 * cellHash(cell); // per-voxel variation, gives the "voxel" look
 
     float ndl = max(dot(n, uSunDir), 0.0);

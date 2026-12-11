@@ -245,16 +245,31 @@ Maps are finite heightmaps, authored in the sandbox and saved as `.terrain` file
   |---|---|---|---|---|---|
   | 512 m | 0.4 m | 1281² | 5 MB | 1.6 MB | 0.1 s |
   | 8 x 8 km | 1 m | 8193² | 192 MB | 64 MB | 4 s |
+  | 20 x 20 km (sandbox default) | 2 m | 10001² | 300 MB (+12 MB water) | – | 16 s (12 cores, with rivers) |
 
   Up to 16385 samples a side. Generating or loading a big map takes seconds, so do it on a worker
   thread; both take an optional `std::atomic<float>*` for progress. The sandbox does this.
+- **Water.** A second, coarser layer (one sample every 4 height cells) holds the water surface, or
+  none. Where it's above the ground, `Terrain` fills the columns with water voxels (the style's
+  `water()` palette entry, `Material::Water`) in near and far tiles alike. The surface may slope
+  (rivers); shores come from the fine heightmap. Water voxels are see-through (drawn by the glass
+  pass, with refraction and depth color), take no part in collision or connectivity, and never
+  break; blast holes below the surface fill with water. `waterLevel(x, z)` / `waterDepth(x, z)` let
+  the game query it. `generateWater(levelAt)` fills it; the layout is the game's.
+- **Past the map edge.** `TerrainSettings::beyondMap` builds tiles that far outside the map too,
+  continuing its edge (heights and water clamp): a sea at the border reaches the horizon.
 - **Look (`TerrainStyle`).** The game gives the map a style: the palette, which voxels each column
   gets (from its height, slope, paint and LOD level) and fine detail added between samples. The
   default is plain grey ground.
 - **Generation.** `generate(heightAt)` fills every sample from a function on all cores; the game
   decides what that is. The sandbox's `game::generateNaturalTerrain` uses layered Perlin noise
   (continental shapes, hills, bumps, ridged mountains, domain warp, an optional flat middle) and
-  saves its settings in the map's user data. `editRegion()` changes heights and paint in an area
+  saves its settings in the map's user data. On top of that `game::WorldLayout` puts a sea around
+  the map's border, digs lake basins, and finds rivers from the land itself: a priority flood from
+  the sea gives every 40 m cell the way its water leaves, cells draining more than `riverArea`
+  become river, and channels and banks are carved along them (their surface only ever goes down).
+  `mappreview [size] [out.ppm] [seed]` writes a top-down picture of a generated map and checks the
+  file round trip. `editRegion()` changes heights and paint in an area
   (the sandbox builds its runway with it).
 - **Brushes.** `applyBrush()` raises, lowers, smooths, flattens (to the height you clicked) or
   paints, with a soft falloff. Call it every frame while the mouse is held.
@@ -263,7 +278,8 @@ Maps are finite heightmaps, authored in the sandbox and saved as `.terrain` file
   the surface it's dirt, then stone, with a bedrock layer at the bottom.
 - **Files.** `save(path)` / `TerrainMap::load(path)`. The binary format is described in
   `TerrainMap.cpp`: magic `VXTR`, version, size, the game's user data (up to 4 KB), then delta-coded heights and
-  run-length paint (version 2). Version 1 files (float heights) still load.
+  run-length paint, then the water layer (version 3). Version 2 files (no water) and version 1 files
+  (float heights) still load.
 
 **Streaming (`Terrain`).** An 8 km map at 10 cm would be trillions of voxels, so only the
 ground within `nearRadius` (40 m, counting height above the ground) of the camera is voxels:

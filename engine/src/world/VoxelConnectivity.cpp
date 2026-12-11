@@ -47,12 +47,18 @@ void VoxelConnectivity::labelChunk(const VoxelObject& o, int ci) {
     const glm::ivec3 size = o.chunkMax(ci) - base;
     static const glm::ivec3 kDirs[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
     std::vector<glm::ivec3> stack;
+    // Fluids (water) hold nothing up and never break off: they count as empty here.
+    const Palette& pal = o.palette();
+    auto solid = [&](glm::ivec3 g) {
+        const uint8_t v = o.get(g);
+        return v != 0 && !isFluid(pal.materials[v]);
+    };
 
     for (int z = 0; z < size.z; ++z)
         for (int y = 0; y < size.y; ++y)
             for (int x = 0; x < size.x; ++x) {
                 glm::ivec3 p0(x, y, z);
-                if (chunk.labels[size_t(localIndex(p0))] || !o.get(base + p0)) continue;
+                if (chunk.labels[size_t(localIndex(p0))] || !solid(base + p0)) continue;
                 if (chunk.components.size() >= 0xFFFE) return; // can't happen with 16^3, but be safe
                 const uint16_t id = uint16_t(chunk.components.size() + 1);
                 Component comp;
@@ -72,7 +78,7 @@ void VoxelConnectivity::labelChunk(const VoxelObject& o, int ci) {
                         glm::ivec3 q = p + d;
                         if (glm::any(glm::lessThan(q, glm::ivec3(0))) || glm::any(glm::greaterThanEqual(q, size))) continue;
                         uint16_t& l = chunk.labels[size_t(localIndex(q))];
-                        if (!l && o.get(base + q)) {
+                        if (!l && solid(base + q)) {
                             l = id;
                             stack.push_back(q);
                         }

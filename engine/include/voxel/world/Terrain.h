@@ -29,6 +29,9 @@ struct TerrainSettings {
     float skinDepth = 3.0f;       // voxels kept below the lowest surface point of a near tile (m)
     int farSkinRows = 3;          // far tiles: voxels kept below their lowest column, enough to close
                                   // gaps against a coarser neighbour
+    // Tiles are built this far (m) outside the map too, continuing its edge (heights, paint and water
+    // clamp to the edge): e.g. a sea at the map's border that reaches the horizon. 0 = the map ends.
+    float beyondMap = 0.0f;
     float fadeWidth = 8.0f;       // near tiles blend into the far voxels over this band at the edge (m)
     bool smoothShading = false;   // shade terrain with the slope instead of cube faces (not cubic)
     float rebuildDelay = 0.35f;   // after an edit, wait this long (s) before rebuilding voxel tiles there
@@ -67,6 +70,7 @@ public:
     VoxelObject generateLod(int level, glm::ivec2 coord, const std::vector<Damage>& damage) const;
 
 private:
+    bool inside(float x, float z) const; // within the map, or within beyondMap of it
     const TerrainSettings& m_s;
     const TerrainMap& m_map;
 };
@@ -191,6 +195,8 @@ private:
     void addTile(Scene& scene, glm::ivec2 tile, TileResult&& result);
     void prepareTile(TileResult& r, bool ahead) const;
     void handleEdits(Scene& scene);
+    // Blast holes in a voxel tile below the map's water surface fill with water.
+    void refillWater(VoxelObject& o);
     void updateLod(glm::vec3 focus);
     void dropFinishedDiscards();
 

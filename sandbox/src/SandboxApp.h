@@ -141,8 +141,8 @@ private:
     voxel::TerrainSettings m_terrainSettings;
     game::TerrainNoiseParams m_noiseParams;
     bool m_useTerrain = true;
-    int m_mapSize = 8192;   // meters, for new maps
-    float m_mapCell = 1.0f; // meters between height samples, for new maps
+    int m_mapSize = 20000;  // meters, for new maps
+    float m_mapCell = 2.0f; // meters between height samples, for new maps (300 MB at 20 km)
     // Generating or loading a big map takes seconds, so it runs in the background.
     std::future<std::optional<voxel::TerrainMap>> m_mapJob;
     std::atomic<float> m_mapProgress{0.0f};

@@ -56,6 +56,9 @@ public:
     // area, Far (LOD) tiles hide where near tiles are fully shown.
     enum class TerrainRole : uint8_t { None, Near, Far };
     TerrainRole terrainRole = TerrainRole::None;
+    // Render hint: false when no voxel uses a see-through (glass, water) palette entry even though
+    // the palette has one, so the glass passes skip the object (terrain tiles without water).
+    bool mayHaveGlass = true;
 
     // --- Grid access -----------------------------------------------------
     glm::ivec3 dims() const { return m_dims; }

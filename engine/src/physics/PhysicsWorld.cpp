@@ -116,7 +116,7 @@ std::vector<Box> greedyBoxes(const VoxelObject& obj, glm::ivec3 lo, glm::ivec3 h
     Material current = Material::Generic;
     auto free = [&](int x, int y, int z) {
         uint8_t v = obj.get({x, y, z});
-        return v != 0 && !used[idx(x, y, z)] && obj.palette().materials[v] == current;
+        return v != 0 && !used[idx(x, y, z)] && obj.palette().materials[v] == current;  // never a fluid: current isn't
     };
 
     std::vector<Box> boxes;
@@ -124,7 +124,7 @@ std::vector<Box> greedyBoxes(const VoxelObject& obj, glm::ivec3 lo, glm::ivec3 h
         for (int y = lo.y; y < hi.y; ++y)
             for (int x = lo.x; x < hi.x; ++x) {
                 const uint8_t v0 = obj.get({x, y, z});
-                if (v0 == 0 || used[idx(x, y, z)]) continue;
+                if (v0 == 0 || used[idx(x, y, z)] || isFluid(obj.palette().materials[v0])) continue; // water doesn't collide
                 current = obj.palette().materials[v0];
                 int x1 = x + 1;
                 while (x1 < hi.x && free(x1, y, z)) ++x1;

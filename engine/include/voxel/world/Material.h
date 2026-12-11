@@ -17,6 +17,7 @@ enum class Material : uint8_t {
     Light, // emissive
     Stone,
     Bedrock, // never breaks (terrain floor)
+    Water,   // see-through like glass, no collision, never breaks (terrain lakes, rivers, sea)
     Count
 };
 
@@ -31,5 +32,8 @@ struct MaterialInfo {
 };
 
 const MaterialInfo& materialInfo(Material m);
+// Voxels of a fluid (water) are drawn, but take no part in collision or in deciding which voxels
+// are still connected to the ground.
+inline bool isFluid(Material m) { return m == Material::Water; }
 
 } // namespace voxel

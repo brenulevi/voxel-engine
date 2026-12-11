@@ -6,6 +6,7 @@ add_library(game STATIC
     src/world/RunwayLights.cpp
     src/world/Weather.cpp
     src/world/NaturalTerrain.cpp
+    src/world/WorldLayout.cpp
     src/MouseAimPilot.cpp)
 target_include_directories(game PUBLIC src)
 target_link_libraries(game PUBLIC Voxel::Engine)
@@ -32,3 +33,8 @@ target_link_libraries(flighttest PRIVATE game)
 if(MSVC)
     target_compile_options(flighttest PRIVATE /utf-8)
 endif()
+
+# Headless world check: build/<preset>/sandbox/mappreview [size_m] [out.ppm] [seed] (top-down picture
+# of a generated map, plus a save/load round trip); mappreview --load file.terrain [out.ppm]
+add_executable(mappreview tools/MapPreview.cpp)
+target_link_libraries(mappreview PRIVATE game)

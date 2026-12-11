@@ -39,6 +39,18 @@ struct TerrainNoiseParams {
     float flatBlend = 40.0f;
     float detailScale = 6.0f;
     float detailHeight = 0.3f;
+    // World layout (see WorldLayout). Saved after the fields above, so maps saved before these
+    // existed read them as these defaults.
+    float landLift = 8.0f;           // added to the land outside the flat center, so most of it is above the sea
+    float seaLevel = 0.0f;           // 0 keeps the sea surface flat across every far voxel size
+    float oceanWidth = 1800.0f;      // sea along the map border, from the edge (m; at most 12% of the map); 0 = none
+    float coastNoise = 700.0f;       // how far the coastline wanders in and out (m)
+    float seaDepth = 40.0f;          // sea floor below sea level, away from the shore (m)
+    float lakeCount = 6.0f;          // lake basins dug inland (more form where the land closes in)
+    float lakeRadius = 520.0f;
+    float lakeDepth = 18.0f;
+    float riverArea = 3.0f;          // land drained (km^2) before a stream shows as a river; 0 = no rivers
+    float riverWidth = 14.0f;        // m where a river starts; wider downstream
 };
 
 // How the natural terrain looks: palette, column materials and the fine detail noise.
@@ -47,12 +59,13 @@ public:
     explicit NaturalTerrainStyle(const TerrainNoiseParams& params);
 
     // Palette indices.
-    enum : uint8_t { Grass = 1, Dirt, Stone, Sand, Snow, Bedrock, GrassDark, Asphalt, Marking };
+    enum : uint8_t { Grass = 1, Dirt, Stone, Sand, Snow, Bedrock, GrassDark, Asphalt, Marking, Water, Mud };
 
     voxel::Palette palette() const override;
     void fillColumn(const voxel::TerrainColumn& column, uint8_t* out, int depth) const override;
     uint8_t bedrock() const override { return Bedrock; }
     uint8_t fill() const override { return Stone; }
+    uint8_t water() const override { return Water; }
     float detail(float x, float z, uint8_t paint) const override;
 
 private:
@@ -81,6 +94,7 @@ struct Runway {
 void buildRunway(voxel::TerrainMap& map, const Runway& r, float shoulder = 40.0f);
 // A spot for a runway of this length near `around` (world x, z): the axis-aligned strip whose
 // centerline is flattest, starting `minDistance` away. Height is the strip's mean ground height.
+// Skips strips with water on them.
 Runway findRunwaySite(const voxel::TerrainMap& map, glm::vec2 around, float length, float width, float minDistance);
 
 } // namespace game
