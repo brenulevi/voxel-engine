@@ -13,6 +13,7 @@ engine/    Static library (Voxel::Engine). Knows nothing about any game: it prov
   include/voxel/world    VoxelObject (voxel grid + palette + transform), Palette, Material, Scene,
                          TerrainMap / Terrain / TerrainStyle (heightfield storage, streaming, LOD)
   include/voxel/physics  PhysicsWorld (Jolt wrapper, voxel collision shapes)
+  include/voxel/net      UDP sockets, byte serialization, NetSession (multiplayer sessions, replication)
   include/voxel/io       MagicaVoxel .vox load/save
   include/voxel/debug    ImGui layer (base for the in-game dev editor)
   assets/shaders         Engine shaders (voxel raymarcher, shadows, sky, ground; supports #include)
@@ -20,6 +21,7 @@ engine/    Static library (Voxel::Engine). Knows nothing about any game: it prov
 sandbox/   The game side (for now a test game). Owns its own assets/.
   src/vehicles  Airplane (flight model on a voxel body), the trainer model, nav lights
   src/world     NaturalTerrain (noise generator, look, runways), runway lights, weather presets
+  src/net       Multiplayer (players' airplanes and blasts over NetSession)
   src/          MouseAimPilot, FighterHud, SandboxApp (the app)
            Gameplay code is the `game` library (namespace `game`), shared by the app and tools.
 game/      (later) The actual game, linking Voxel::Engine the same way.
@@ -135,6 +137,14 @@ After a blast, every changed object is flood-filled. For static objects, voxels 
 bottom layer of the grid (resting on the ground) stay; any island not connected breaks off as a new
 dynamic object. Dynamic objects keep their largest piece. Islands under `minDebrisVoxels` vanish as dust.
 Rendering interpolates between fixed steps, so motion is smooth at any frame rate.
+
+`BodyType::Kinematic` objects are moved by the game, not by forces: `Scene::moveKinematic()` gets one
+to a transform by the end of the next step, pushing dynamic bodies out of the way (remote players'
+vehicles in multiplayer are kinematic). Blasts carve them but don't push them.
+
+`Scene::explode()` reaches only the terrain tiles that are loaded as voxels (near the camera).
+`Terrain::addCrater()` remembers a blast so every voxel tile made later gets it too, for blasts on
+ground that isn't loaded here (another player's, a replay).
 
 ### Internal chunks
 
@@ -351,3 +361,45 @@ sun or the clouds change. Clouds also shade the sunlight on everything below the
 Which layers are out and how they look is the game's choice: the sandbox's weather presets
 (`game::applyWeather`, sandbox/src/world/Weather.h) set them. The sandbox's debug panel (F1) has a
 Clouds section with every setting.
+
+## Multiplayer
+
+The engine's networking (`voxel/net`) is a small UDP layer with no dependencies:
+
+- `NetSession` is a listen server: one player hosts (peer 0), the others join it and get peer ids
+  from 1. Clients only talk to the host, which relays what is meant for everyone. Peers that stop
+  answering time out.
+- Game messages are a type byte and a payload (`ByteWriter` / `ByteReader`), sent reliable
+  (delivered once, in order per sender, resent until acknowledged) or unreliable (latest wins). Many
+  messages share one packet; every packet acknowledges the other side's last 33.
+- Entities are replicated things (a vehicle, a projectile), each owned by the peer that spawned it.
+  The owner sets its state (position, rotation, velocities, optional extra bytes) every tick; the
+  others get it 30 times a second and sample it a little in the past (Hermite position, slerped
+  rotation), so remote motion stays smooth through jitter and loss. Each entity's delay adapts to how
+  late its states arrive (more for one relayed through the host). Late joiners get every entity.
+- `time()` is the host's clock on every peer (clients estimate the offset from pings), so states
+  from anyone line up.
+- `NetSettings::simulatedLoss/Latency/Jitter` make a bad network on purpose, for testing.
+
+The engine doesn't make game rules. The sandbox's `game::Multiplayer` (sandbox/src/net) does:
+every player flies their own airplane and sees the others' (built from the same model, added as
+kinematic bodies with nav lights). Blasts (clicks, `PROFILE_BLAST`, airplane crashes) go through the
+host, which applies them and tells everyone, so all players carve the same craters in the same order.
+The host keeps them and sends them to players who join later, and each player's terrain remembers
+them (`addCrater`) for tiles it loads later. Players spawn 30 m apart down the runway.
+
+```
+NET_HOST=27015 ./build/release/sandbox/sandbox            # host
+NET_JOIN=127.0.0.1:27015 ./build/release/sandbox/sandbox  # another player (same map settings)
+```
+
+The F1 panel has a Multiplayer section too (host, join, simulated loss and latency, stats).
+`NET_LOSS=0.1 NET_LATENCY=80 NET_JITTER=20` try a bad network. Everyone needs the same map (the
+generator is deterministic, so the same `MAP_SIZE` or the same `MAP_LOAD` file).
+`build/<preset>/sandbox/nettest [loss] [latency_ms] [jitter_ms]` checks the session headlessly: a host
+and three clients on loopback, the shared clock, reliable ordering through the relay, interpolation
+error against a known path, late join and leaving.
+
+Not yet: client-side prediction of shared physics objects (crates and debris are simulated by each
+player on their own), voxel damage on remote airplanes isn't sent, no NAT traversal or encryption,
+and the Windows socket code is untested.

@@ -546,7 +546,7 @@ void Airplane::fixedUpdate(Scene& scene, VoxelObject& object, float dt, const Gr
             const float radius = std::clamp(lost * 0.06f, 0.8f, 3.0f), strength = std::clamp(lost / 30.0f, 0.3f, 1.5f);
             log::info("Airplane crash: lost ", lost, " m/s, blast r=", radius, " strength ", strength);
             scene.explode(at, radius, strength);
-            if (onCrash) onCrash(at, radius);
+            if (onCrash) onCrash(at, radius, strength);
             updateDamage(scene, object);
         }
     }

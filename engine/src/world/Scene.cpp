@@ -21,7 +21,8 @@ VoxelObject& Scene::add(VoxelObject&& object, BodyType type, const VoxelShapeRef
 VoxelObject& Scene::add(VoxelObject&& object, BodyType type, glm::vec3 lin, glm::vec3 ang, const VoxelShapeRef& shape) {
     using Clock = std::chrono::steady_clock;
     auto obj = std::make_unique<VoxelObject>(std::move(object));
-    obj->dynamic = type == BodyType::Dynamic;
+    obj->dynamic = type != BodyType::Static;
+    obj->kinematic = type == BodyType::Kinematic;
     obj->prevPosition = obj->position;
     obj->prevRotation = obj->rotation;
     const auto t0 = Clock::now();
@@ -89,6 +90,10 @@ void Scene::fixedUpdate(float dt) {
         if (m_objects[i]->position.y < -100.0f) removeAt(i);
 }
 
+void Scene::moveKinematic(VoxelObject& o, glm::vec3 position, glm::quat rotation, float dt) {
+    if (o.kinematic && o.physicsBody != kInvalidBody) m_physics.moveKinematic(o.physicsBody, position, rotation, dt);
+}
+
 std::optional<SceneHit> Scene::raycast(glm::vec3 origin, glm::vec3 dir, float maxDistance, const VoxelObject* ignore) {
     std::optional<SceneHit> best;
     float bestDist = std::numeric_limits<float>::max();
@@ -113,7 +118,7 @@ int Scene::explode(glm::vec3 center, float radius, float strength) {
 
     const float reach = radius * 2.0f;
     for (auto& o : m_objects) {
-        if (!o->dynamic || o->physicsBody == kInvalidBody) continue;
+        if (!o->dynamic || o->kinematic || o->physicsBody == kInvalidBody) continue;
         glm::vec3 com = m_physics.centerOfMass(o->physicsBody);
         glm::vec3 d = com - center;
         float dist = glm::length(d);
@@ -184,7 +189,7 @@ void Scene::processChanges() {
             continue;
         }
         if (o.physicsBody != kInvalidBody) m_physics.updateVoxelShape(o.physicsBody, o, dirty);
-        else o.physicsBody = m_physics.createVoxelBody(o, o.dynamic ? BodyType::Dynamic : BodyType::Static);
+        else o.physicsBody = m_physics.createVoxelBody(o, o.kinematic ? BodyType::Kinematic : o.dynamic ? BodyType::Dynamic : BodyType::Static);
     }
 
     for (auto& p : spawned) add(std::move(*p.object), BodyType::Dynamic, p.linearVelocity, p.angularVelocity);

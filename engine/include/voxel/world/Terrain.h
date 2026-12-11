@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <future>
+#include <mutex>
 #include <glm/glm.hpp>
 #include <memory>
 #include <unordered_map>
@@ -118,8 +119,15 @@ public:
     // The camera's vertical field of view (radians) and the viewport height (pixels), for picking
     // far-voxel sizes by how big they look on screen. Call before update() when either changes.
     void setView(float fovY, int viewportHeight) { m_fovY = fovY; m_viewportHeight = std::max(viewportHeight, 1); }
-    // Forget all loaded tiles (call after Scene::clear()). Also drops remembered damage.
+    // Forget all loaded tiles (call after Scene::clear()). Also drops remembered damage and craters.
     void reset();
+
+    // A blast that every voxel tile made from now on gets, wherever it is: for blasts on ground that
+    // may not be loaded here (another player's, in multiplayer; a replay). Scene::explode only
+    // reaches the tiles that are loaded, so call both. Tiles being generated right now get it too.
+    // (Far tiles show it once a near tile there has been loaded.)
+    void addCrater(glm::vec3 center, float radius, float strength = 1.0f);
+    size_t craterCount() const;
 
     TerrainMap& map() { return *m_map; }
     const TerrainMap& map() const { return *m_map; }
@@ -202,8 +210,17 @@ private:
         VoxelObject object{glm::ivec3(1)};
         VoxelShapeRef shape;    // null: built when added
         size_t generatedSolid = 0; // SIZE_MAX: restored from damage
+        size_t craters = 0;        // addCrater blasts already carved into it
         float genMs = 0.0f, prepareMs = 0.0f;
     };
+    struct Crater {
+        glm::vec3 center;
+        float radius, strength;
+    };
+    std::vector<Crater> m_craters;
+    mutable std::mutex m_craterMutex;
+    // Carves craters [first, count) that reach the object. Returns how many it checked (count).
+    size_t carveCraters(VoxelObject& o, size_t first) const;
     void addTile(Scene& scene, glm::ivec2 tile, TileResult&& result);
     void prepareTile(TileResult& r, bool ahead) const;
     void handleEdits(Scene& scene);

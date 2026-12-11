@@ -1,0 +1,160 @@
+// Headless check of the engine's networking (voxel::net::NetSession) on this machine's loopback,
+// under simulated packet loss, latency and jitter: one host and three clients in one process.
+//
+//   nettest [loss 0..1] [latency_ms] [jitter_ms]     (default 0.2 60 30)
+//
+// Checks: joining, the shared clock (every client has its own time base), reliable messages (all
+// arrive, once, in order, relayed by the host), entity replication with interpolation (error
+// against the true motion), late join (a client that joins later gets the existing entities), and
+// leaving (the others see its entities and the peer go).
+#include <voxel/net/NetSession.h>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <thread>
+#include <vector>
+
+using namespace voxel::net;
+
+namespace {
+// The true motion of the test entity: a circle at 80 m/s with a climb, banking.
+NetTransform truth(double t) {
+    const double w = 0.4, r = 200.0;
+    NetTransform s;
+    s.position = glm::vec3(float(r * std::cos(w * t)), float(500.0 + 10.0 * std::sin(0.7 * t)), float(r * std::sin(w * t)));
+    s.velocity = glm::vec3(float(-r * w * std::sin(w * t)), float(7.0 * std::cos(0.7 * t)), float(r * w * std::cos(w * t)));
+    const float heading = float(-w * t);
+    s.rotation = glm::angleAxis(heading, glm::vec3(0, 1, 0)) * glm::angleAxis(0.5f, glm::vec3(0, 0, 1));
+    s.angularVelocity = glm::vec3(0.0f, float(-w), 0.0f);
+    return s;
+}
+
+int failures = 0;
+void check(bool ok, const char* what) {
+    std::printf("  [%s] %s\n", ok ? " ok " : "FAIL", what);
+    if (!ok) ++failures;
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    NetSettings cfg;
+    cfg.simulatedLoss = argc > 1 ? float(std::atof(argv[1])) : 0.2f;
+    cfg.simulatedLatency = (argc > 2 ? float(std::atof(argv[2])) : 60.0f) / 1000.0f;
+    cfg.simulatedJitter = (argc > 3 ? float(std::atof(argv[3])) : 30.0f) / 1000.0f;
+    std::printf("nettest: loss %.0f%%, latency %.0f ms + jitter %.0f ms (each way)\n", cfg.simulatedLoss * 100.0f,
+                cfg.simulatedLatency * 1000.0f, cfg.simulatedJitter * 1000.0f);
+
+    NetSession host(cfg);
+    if (!host.host(0)) { std::printf("cannot open a UDP port\n"); return 1; }
+    const Address hostAddr = Address::loopback(host.port());
+
+    struct Client {
+        std::unique_ptr<NetSession> s;
+        double clockBase; // each client's own clock is offset from the host's
+        std::vector<int> received; // reliable message numbers, in arrival order
+        std::map<EntityId, int> spawned;
+        int despawned = 0, peersLeft = 0;
+    };
+    std::vector<Client> clients(3);
+    std::vector<int> hostReceived;
+    for (int i = 0; i < 3; ++i) {
+        Client& c = clients[size_t(i)];
+        c.s = std::make_unique<NetSession>(cfg);
+        c.clockBase = 1000.0 * (i + 1) + 0.123 * i;
+        c.s->onMessage = [&c](PeerId, uint8_t type, ByteReader& r) { if (type == 7) c.received.push_back(int(r.u32())); };
+        c.s->onEntitySpawned = [&c](EntityId id, PeerId, uint16_t kind, ByteReader&) { c.spawned[id] = kind; };
+        c.s->onEntityDespawned = [&c](EntityId) { ++c.despawned; };
+        c.s->onPeerLeft = [&c](PeerId) { ++c.peersLeft; };
+    }
+    host.onMessage = [&](PeerId, uint8_t type, ByteReader& r) { if (type == 7) hostReceived.push_back(int(r.u32())); };
+
+    const double dt = 1.0 / 60.0;
+    double t = 0.0;
+    auto step = [&](double seconds, auto&& each) {
+        for (double end = t + seconds; t < end; t += dt) {
+            host.update(t);
+            for (Client& c : clients)
+                if (c.s->state() != NetState::Offline) c.s->update(t + c.clockBase);
+            each();
+            std::this_thread::sleep_for(std::chrono::microseconds(300)); // let loopback deliver
+        }
+    };
+    auto nothing = [] {};
+
+    std::printf("join:\n");
+    clients[0].s->join(hostAddr);
+    clients[1].s->join(hostAddr);
+    step(1.5, nothing);
+    check(clients[0].s->state() == NetState::Connected && clients[1].s->state() == NetState::Connected, "two clients connected");
+    check(host.peers().size() == 2, "host sees two peers");
+    check(clients[1].s->peers().size() == 2, "client 2 sees the host and client 1");
+
+    std::printf("clock:\n");
+    step(3.0, nothing);
+    double worst = 0.0;
+    for (int i = 0; i < 2; ++i) worst = std::max(worst, std::abs(clients[size_t(i)].s->time() - host.time()));
+    std::printf("  shared clock error: %.1f ms\n", worst * 1000.0);
+    check(worst < 0.02, "clients agree with the host's clock within 20 ms");
+
+    std::printf("entity + reliable messages:\n");
+    NetSession& owner = *clients[0].s;
+    const EntityId plane = owner.spawnEntity(1, {});
+    int sent = 0;
+    double errSum = 0.0, errMax = 0.0, errHostMax = 0.0;
+    int errN = 0;
+    step(10.0, [&] {
+        owner.setEntityState(plane, truth(owner.time()));
+        if (sent < 300 && int(t * 60.0) % 2 == 0) { // 30 messages a second
+            ByteWriter w;
+            w.u32(uint32_t(sent++));
+            owner.send(kAllPeers, 7, w.data, true);
+        }
+        NetTransform got;
+        NetSession& viewer = *clients[1].s;
+        if (t > 7.0 && viewer.sampleEntity(plane, got)) {
+            const double e = glm::length(got.position - truth(viewer.time() - viewer.entityDelay(plane)).position);
+            errSum += e;
+            errMax = std::max(errMax, e);
+            ++errN;
+        }
+        if (t > 7.0 && host.sampleEntity(plane, got))
+            errHostMax = std::max(errHostMax, double(glm::length(got.position - truth(host.time() - host.entityDelay(plane)).position)));
+    });
+    step(3.0, nothing); // let the last reliable messages through
+    check(clients[1].spawned.count(plane) == 1, "client 2 got the entity (relayed by the host)");
+    std::printf("  interpolation error at 80 m/s: mean %.2f m, max %.2f m (client 2, %.0f ms behind), max %.2f m (host, %.0f ms behind)\n",
+                errN ? errSum / errN : -1.0, errMax, clients[1].s->entityDelay(plane) * 1000.0, errHostMax,
+                host.entityDelay(plane) * 1000.0);
+    check(errN > 100 && errMax < 2.0, "client 2 shows the entity within 2 m of its true position");
+    auto inOrder = [&](const std::vector<int>& v) {
+        if (int(v.size()) != sent) return false;
+        for (int i = 0; i < sent; ++i)
+            if (v[size_t(i)] != i) return false;
+        return true;
+    };
+    std::printf("  reliable: sent %d, host got %zu, client 2 got %zu\n", sent, hostReceived.size(), clients[1].received.size());
+    check(inOrder(hostReceived), "host got every reliable message once, in order");
+    check(inOrder(clients[1].received), "client 2 got every relayed reliable message once, in order");
+
+    std::printf("late join:\n");
+    clients[2].s->join(hostAddr);
+    step(2.0, [&] { owner.setEntityState(plane, truth(owner.time())); });
+    NetTransform got;
+    check(clients[2].spawned.count(plane) == 1, "a late joiner gets the existing entity");
+    check(clients[2].s->sampleEntity(plane, clients[2].s->renderTime(), got), "and its state");
+
+    std::printf("leave:\n");
+    owner.disconnect();
+    step(1.5, nothing);
+    check(host.peers().size() == 2, "host sees the remaining two peers");
+    check(clients[1].despawned == 1 && clients[2].despawned == 1, "the others lose the departed peer's entity");
+    check(clients[1].peersLeft == 1, "and are told the peer left");
+
+    const NetStats s = host.stats();
+    std::printf("host: %llu packets sent, %llu received, %.1f KB sent, rtt %.0f ms\n", (unsigned long long)s.packetsSent,
+                (unsigned long long)s.packetsReceived, double(s.bytesSent) / 1024.0, s.rttMs);
+    std::printf(failures ? "nettest: %d FAILED\n" : "nettest: all passed\n", failures);
+    return failures ? 1 : 0;
+}

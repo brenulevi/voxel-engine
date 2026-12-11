@@ -282,10 +282,10 @@ BodyHandle PhysicsWorld::createVoxelBody(const VoxelObject& obj, BodyType type, 
     m->stats.lastShapeBoxes = built->boxes;
     m->stats.lastShapeBuildMs = prebuilt ? 0.0f : built->buildMs; // a prebuilt shape cost this thread nothing
 
-    const bool dynamic = type == BodyType::Dynamic;
+    const bool dynamic = type == BodyType::Dynamic, kinematic = type == BodyType::Kinematic;
     JPH::BodyCreationSettings s(shape, JPH::RVec3(toJ(obj.position)), toJ(glm::normalize(obj.rotation)),
-                                dynamic ? JPH::EMotionType::Dynamic : JPH::EMotionType::Static,
-                                dynamic ? Layers::Moving : Layers::NonMoving);
+                                dynamic ? JPH::EMotionType::Dynamic : kinematic ? JPH::EMotionType::Kinematic : JPH::EMotionType::Static,
+                                dynamic || kinematic ? Layers::Moving : Layers::NonMoving);
     s.mFriction = 0.7f;
     s.mRestitution = 0.05f;
     if (dynamic) {
@@ -293,7 +293,8 @@ BodyHandle PhysicsWorld::createVoxelBody(const VoxelObject& obj, BodyType type, 
         s.mLinearVelocity = toJ(lin);
         s.mAngularVelocity = toJ(ang);
     }
-    JPH::BodyID id = m->bodies().CreateAndAddBody(s, dynamic ? JPH::EActivation::Activate : JPH::EActivation::DontActivate);
+    if (kinematic) s.mAllowSleeping = false;
+    JPH::BodyID id = m->bodies().CreateAndAddBody(s, dynamic || kinematic ? JPH::EActivation::Activate : JPH::EActivation::DontActivate);
     if (id.IsInvalid()) {
         log::error("Physics: out of bodies");
         return kInvalidBody;
@@ -363,6 +364,10 @@ void PhysicsWorld::getTransform(BodyHandle h, glm::vec3& p, glm::quat& r) const 
 
 void PhysicsWorld::setTransform(BodyHandle h, glm::vec3 p, glm::quat r) {
     m->bodies().SetPositionAndRotation(JPH::BodyID(h), JPH::RVec3(toJ(p)), toJ(glm::normalize(r)), JPH::EActivation::Activate);
+}
+
+void PhysicsWorld::moveKinematic(BodyHandle h, glm::vec3 p, glm::quat r, float dt) {
+    m->bodies().MoveKinematic(JPH::BodyID(h), JPH::RVec3(toJ(p)), toJ(glm::normalize(r)), std::max(dt, 1e-4f));
 }
 
 glm::vec3 PhysicsWorld::linearVelocity(BodyHandle h) const { return toG(m->bodies().GetLinearVelocity(JPH::BodyID(h))); }

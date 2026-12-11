@@ -19,6 +19,8 @@ add_library(voxel_engine STATIC
     src/world/Terrain.cpp
     src/world/Particles.cpp
     src/physics/PhysicsWorld.cpp
+    src/net/Socket.cpp
+    src/net/NetSession.cpp
     src/io/VoxFile.cpp
     src/ui/StrokeFont.cpp
     src/ui/VectorCanvas.cpp
@@ -27,6 +29,9 @@ add_library(Voxel::Engine ALIAS voxel_engine)
 
 target_include_directories(voxel_engine PUBLIC include)
 target_link_libraries(voxel_engine PUBLIC glad glfw glm::glm imgui Jolt)
+if(WIN32)
+    target_link_libraries(voxel_engine PUBLIC ws2_32)
+endif()
 target_compile_definitions(voxel_engine PUBLIC
     GLFW_INCLUDE_NONE
     VOXEL_ENGINE_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"

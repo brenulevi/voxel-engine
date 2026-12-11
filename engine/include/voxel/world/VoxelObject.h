@@ -49,7 +49,8 @@ public:
     glm::quat prevRotation{1.0f, 0.0f, 0.0f, 0.0f};
     // Physics body, managed by Scene. kInvalidBody (0xFFFFFFFF) when it has none.
     uint32_t physicsBody = 0xFFFFFFFFu;
-    bool dynamic = false;
+    bool dynamic = false;   // moves (a dynamic or kinematic body)
+    bool kinematic = false; // moved by the game (Scene::moveKinematic), not by forces
     // Render hint: shade with the local surface direction instead of cube faces (terrain).
     bool smoothNormals = false;
     // Render hint for terrain tiles (see Terrain): Near tiles dither out at the edge of the near

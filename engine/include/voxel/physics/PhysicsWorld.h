@@ -9,7 +9,9 @@ namespace voxel {
 
 class VoxelObject;
 
-enum class BodyType { Static, Dynamic };
+// Kinematic: moved by the game (moveKinematic), pushes dynamic bodies but isn't pushed back. For
+// things simulated elsewhere, like another player's vehicle in multiplayer.
+enum class BodyType { Static, Dynamic, Kinematic };
 
 using BodyHandle = uint32_t;
 
@@ -57,6 +59,8 @@ public:
 
     void getTransform(BodyHandle body, glm::vec3& position, glm::quat& rotation) const;
     void setTransform(BodyHandle body, glm::vec3 position, glm::quat rotation);
+    // Kinematic bodies: reach this transform at the end of the next step of dt (velocities follow).
+    void moveKinematic(BodyHandle body, glm::vec3 position, glm::quat rotation, float dt);
     glm::vec3 linearVelocity(BodyHandle body) const;
     glm::vec3 angularVelocity(BodyHandle body) const;
     glm::vec3 pointVelocity(BodyHandle body, glm::vec3 worldPoint) const;

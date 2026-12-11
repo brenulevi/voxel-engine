@@ -1,6 +1,7 @@
 #pragma once
 #include "FighterHud.h"
 #include "MouseAimPilot.h"
+#include "net/Multiplayer.h"
 #include "voxel/core/Application.h"
 #include "voxel/render/Camera.h"
 #include "voxel/render/CloudRenderer.h"
@@ -47,6 +48,7 @@ private:
     void explodeAtCursor();
     int blast(glm::vec3 at, float radius, float strength); // scene explode + fire/smoke/splash
     void throwCrate();
+    int multiplayerSlot() const; // 0 offline / host, else the player number: where to spawn
     void placeLightAtCursor();
     void setNight(bool night);
     void scatterLights(int count);
@@ -141,6 +143,7 @@ private:
     game::Effects m_effects;           // where the game throws them
     game::RunwayLights m_runwayLights;
     game::NavLights m_navLights;
+    game::Multiplayer m_multiplayer; // NET_HOST / NET_JOIN, or the Multiplayer panel
     bool m_runwayLightsOn = true;
     std::vector<voxel::LightSprite> m_frameSprites;
     std::vector<voxel::PointLight> m_frameLights; // m_lights + the lamps' near-field light

@@ -9,6 +9,7 @@ add_library(game STATIC
     src/world/NaturalTerrain.cpp
     src/world/WorldLayout.cpp
     src/world/Effects.cpp
+    src/net/Multiplayer.cpp
     src/MouseAimPilot.cpp)
 target_include_directories(game PUBLIC src)
 target_link_libraries(game PUBLIC Voxel::Engine)
@@ -40,3 +41,7 @@ endif()
 # of a generated map, plus a save/load round trip); mappreview --load file.terrain [out.ppm]
 add_executable(mappreview tools/MapPreview.cpp)
 target_link_libraries(mappreview PRIVATE game)
+
+# Headless networking check on loopback with simulated loss/latency: build/<preset>/sandbox/nettest [loss] [latency_ms] [jitter_ms]
+add_executable(nettest tools/NetTest.cpp)
+target_link_libraries(nettest PRIVATE Voxel::Engine)

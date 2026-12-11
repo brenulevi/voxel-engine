@@ -271,8 +271,39 @@ Terrain::~Terrain() {
     m_discardObjects.clear();
 }
 
+void Terrain::addCrater(glm::vec3 center, float radius, float strength) {
+    std::lock_guard lock(m_craterMutex);
+    m_craters.push_back({center, radius, strength});
+}
+
+size_t Terrain::craterCount() const {
+    std::lock_guard lock(m_craterMutex);
+    return m_craters.size();
+}
+
+size_t Terrain::carveCraters(VoxelObject& o, size_t first) const {
+    std::vector<Crater> list;
+    {
+        std::lock_guard lock(m_craterMutex);
+        if (first >= m_craters.size()) return m_craters.size();
+        list.assign(m_craters.begin() + long(first), m_craters.end());
+        first += list.size();
+    }
+    const glm::vec3 half = o.worldSize() * 0.5f; // tiles are axis aligned, position = grid center
+    for (const Crater& c : list) {
+        const glm::vec3 d = glm::max(glm::abs(c.center - o.position) - half, glm::vec3(0.0f));
+        const float reach = c.radius * 2.0f; // glass shatters out to twice the radius
+        if (glm::dot(d, d) <= reach * reach) o.carveSphere(c.center, c.radius, c.strength);
+    }
+    return first;
+}
+
 void Terrain::reset() {
     m_pending.clear(); // waits for running jobs
+    {
+        std::lock_guard lock(m_craterMutex);
+        m_craters.clear();
+    }
     m_discardTiles.clear();
     m_ready.clear();
     m_loaded.clear();
@@ -324,6 +355,7 @@ void Terrain::addTile(Scene& scene, glm::ivec2 tile, TileResult&& r) {
     if (r.object.solidCount() == 0) return;
     VoxelObject& o = scene.add(std::move(r.object), BodyType::Static, r.shape);
     m_loaded[key(tile)] = {&o, r.generatedSolid == 0 ? o.solidCount() : r.generatedSolid, o.solidCount()};
+    carveCraters(o, r.craters); // blasts while it was being made (the scene splits and refills it as usual)
     const float ms = std::chrono::duration<float, std::milli>(Clock::now() - t0).count();
     m_stats.lastAddMs = ms;
     m_stats.addMs += ms;
@@ -531,6 +563,7 @@ void Terrain::update(Scene& scene, glm::vec3 focus) {
                 o.smoothNormals = smooth;
                 o.terrainRole = VoxelObject::TerrainRole::Near;
                 res.generatedSolid = std::numeric_limits<size_t>::max();
+                res.craters = carveCraters(o, 0); // ones made since it was remembered (the rest change nothing)
                 res.genMs = std::chrono::duration<float, std::milli>(Clock::now() - t0).count();
                 prepareTile(res, ahead2);
                 return res;
@@ -541,6 +574,12 @@ void Terrain::update(Scene& scene, glm::vec3 focus) {
             const auto t0 = Clock::now();
             TileResult res;
             res.object = m_generator.generateTile(t);
+            const size_t solid = res.object.solidCount();
+            res.craters = carveCraters(res.object, 0);
+            if (res.object.solidCount() != solid) {
+                res.generatedSolid = solid; // counts as damaged: remembered, and shown by the far tiles
+                refillWater(res.object);
+            }
             res.genMs = std::chrono::duration<float, std::milli>(Clock::now() - t0).count();
             prepareTile(res, ahead2);
             return res;

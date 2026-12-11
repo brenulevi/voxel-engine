@@ -145,6 +145,14 @@ void SandboxApp::onInit() {
     m_noiseParams.flatRadius = 25.0f;
     std::snprintf(m_mapPath, sizeof(m_mapPath), "%s", assetPath("maps/test.terrain").c_str());
     readProfileEnv();
+    // Multiplayer blasts (everyone's, through the host) carve the loaded ground and are remembered
+    // by the terrain for tiles that load later.
+    m_multiplayer.applyBlast = [this](glm::vec3 at, float radius, float strength) {
+        m_selected = nullptr; // the hit object may split or vanish
+        m_lastCarved = blast(at, radius, strength);
+        if (m_terrain) m_terrain->addCrater(at, radius, strength);
+    };
+    m_multiplayer.readEnv(); // NET_HOST=port / NET_JOIN=host:port
     buildScene(); // on the flat test ground until the map is ready
     // MAP_LOAD=path.terrain starts on a saved map instead of a new one; MAP_SIZE=meters sizes new ones.
     if (const char* v = std::getenv("MAP_SIZE")) {
@@ -231,7 +239,10 @@ void SandboxApp::onShutdown() {
 
 void SandboxApp::buildScene() {
     m_scene->clear();
+    m_multiplayer.sceneCleared(); // the remote airplanes went with it
     if (m_terrain) m_terrain->reset(); // its tiles were just removed with everything else
+    if (m_terrain) // multiplayer: the world keeps every player's craters
+        for (const auto& b : m_multiplayer.blasts()) m_terrain->addCrater(b.at, b.radius, b.strength);
     m_selected = nullptr;
     m_lights.clear();
 
@@ -274,7 +285,7 @@ void SandboxApp::buildScene() {
     m_plane = nullptr;
     m_airplane.reset();
     if (m_terrain && m_runway) spawnOnRunway();
-    else spawnAirplane({0.0f, 1.62f, 40.0f}, glm::angleAxis(glm::radians(90.0f), glm::vec3(0, 1, 0)), 0.0f, 0.0f);
+    else spawnAirplane({0.0f, 1.62f, 40.0f + 20.0f * float(multiplayerSlot())}, glm::angleAxis(glm::radians(90.0f), glm::vec3(0, 1, 0)), 0.0f, 0.0f);
 }
 
 float SandboxApp::groundHeight(float x, float z) const {
@@ -289,7 +300,10 @@ void SandboxApp::spawnAirplane(glm::vec3 position, glm::quat rotation, float spe
     m_airplane = std::make_unique<game::Airplane>(model.spec);
     m_plane = &m_scene->add(std::move(model.object), voxel::BodyType::Dynamic, rotation * glm::vec3(0, 0, -speed));
     m_airplane->attach(*m_scene, *m_plane);
-    m_airplane->onCrash = [this](glm::vec3 at, float radius) { m_effects.blast(m_particles, m_terrain ? m_map.get() : nullptr, at, radius); };
+    m_airplane->onCrash = [this](glm::vec3 at, float radius, float strength) {
+        m_effects.blast(m_particles, m_terrain ? m_map.get() : nullptr, at, radius);
+        m_multiplayer.blast(at, radius, strength, true); // the others get the crater too
+    };
     m_navLights = [&] { auto n = game::NavLights::fromObject(*m_plane); n.navigation = m_navLights.navigation; n.strobes = m_navLights.strobes; return n; }();
     m_airplane->controls.throttle = throttle;
     voxel::log::info("Airplane spawned at (", position.x, ", ", position.y, ", ", position.z, ")");
@@ -306,12 +320,18 @@ void SandboxApp::spawnAirplane(glm::vec3 position, glm::quat rotation, float spe
     }
 }
 
+int SandboxApp::multiplayerSlot() const {
+    const auto& net = m_multiplayer.session();
+    return net.online() ? std::min<int>(net.localPeer(), 8) : 0;
+}
+
 void SandboxApp::spawnOnRunway() {
     if (!m_runway) return;
     const auto& r = *m_runway;
     const float sign = r.length < 0.0f ? -1.0f : 1.0f;
     const glm::vec2 dir = r.alongX ? glm::vec2(sign, 0.0f) : glm::vec2(0.0f, sign);
-    const glm::vec2 at = r.start + dir * 40.0f;
+    // In multiplayer each player gets their own spot, 30 m apart down the runway.
+    const glm::vec2 at = r.start + dir * (40.0f + 30.0f * float(multiplayerSlot()));
     // Grid center is 1.5 m above the tires; 10 cm more for the suspension to settle into.
     spawnAirplane({at.x, r.height + 1.62f, at.y}, glm::quatLookAt(glm::vec3(dir.x, 0.0f, dir.y), glm::vec3(0, 1, 0)), 0.0f, 0.0f);
 }
@@ -635,6 +655,10 @@ void SandboxApp::explodeAtCursor() {
     auto [origin, dir] = mouseRay();
     auto hit = m_scene->raycast(origin, dir, 500.0f);
     if (!hit) return;
+    if (m_multiplayer.online()) { // through the host, so every player gets it in the same order
+        m_multiplayer.blast(hit->hit.worldPos, m_carveRadius, m_blastStrength, false);
+        return;
+    }
     m_selected = nullptr; // the hit object may split or vanish
     m_lastCarved = blast(hit->hit.worldPos, m_carveRadius, m_blastStrength);
 }
@@ -863,6 +887,7 @@ void SandboxApp::onFixedUpdate(double dt) {
         flyMouseAim(static_cast<float>(dt));
         m_airplane->fixedUpdate(*m_scene, *m_plane, static_cast<float>(dt), [this](float x, float z) { return groundHeight(x, z); });
     }
+    m_multiplayer.fixedUpdate(*m_scene, static_cast<float>(dt)); // remote airplanes
     m_scene->fixedUpdate(static_cast<float>(dt));
     m_physicsThisFrameMs += std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ++m_physicsStepsThisFrame;
@@ -1012,7 +1037,9 @@ void SandboxApp::applyProfileCamera() {
     if (m_profileBlast && m_map && elapsed >= m_profileBlastTime) {
         const glm::vec4 b = *m_profileBlast;
         const glm::vec3 at(b.x, m_map->height(b.x, b.y), b.y);
-        const int removed = blast(at, b.z, b.w);
+        int removed = 0;
+        if (m_multiplayer.online()) m_multiplayer.blast(at, b.z, b.w, false);
+        else removed = blast(at, b.z, b.w);
         voxel::log::info("PROFILE blast at t=", elapsed, " (", at.x, ", ", at.y, ", ", at.z, ") radius ", b.z,
                          ": ", removed, " voxels");
         m_profileBlast.reset();
@@ -1308,6 +1335,7 @@ void SandboxApp::onUpdate(double dt) {
         setFlyCamera(false);
     }
     applyProfileCamera(); // again: the map may have just arrived
+    m_multiplayer.update(*m_scene, m_plane, glfwGetTime());
     const auto t0 = std::chrono::steady_clock::now();
     if (m_terrain) {
         m_terrain->setView(m_camera.fovY, window().framebufferSize().y);
@@ -1352,6 +1380,7 @@ void SandboxApp::onRender(double alpha) {
     m_frameLights.assign(m_lights.begin(), m_lights.end());
     if (m_runwayLightsOn && m_runway && m_terrain) m_runwayLights.emit(lightTime, m_frameSprites, &m_frameLights);
     if (m_plane) m_navLights.emit(*m_plane, renderAlpha, lightTime, m_frameSprites, m_frameLights);
+    m_multiplayer.emitLights(renderAlpha, lightTime, m_frameSprites, m_frameLights);
 
     m_cloudRenderer->setGpuTimer(m_renderSettings.gpuTimers);
     m_voxelRenderer->render(m_scene->objects(), m_frameLights, m_camera, window().aspectRatio(), m_renderSettings,
@@ -1537,6 +1566,7 @@ void SandboxApp::onImGui() {
     cloudsUi();
     lightsUi();
     lensFlareUi();
+    m_multiplayer.ui(*m_scene);
 
     ImGui::SeparatorText("Point lights");
     bool night = m_night;

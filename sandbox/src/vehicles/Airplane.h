@@ -141,7 +141,7 @@ public:
     const AirplaneSpec& spec() const { return m_spec; }
 
     bool crashDamage = true;         // hard impacts blast voxels off the airplane and what it hit
-    std::function<void(glm::vec3 at, float radius)> onCrash; // after a crash blast (effects: fire, smoke)
+    std::function<void(glm::vec3 at, float radius, float strength)> onCrash; // after a crash blast (effects, multiplayer)
     float crashSpeed = 14.0f;        // m/s of speed lost in one step that counts as a crash
 
 private:

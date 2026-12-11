@@ -56,6 +56,9 @@ public:
 
     // Physics tick. Call from Application::onFixedUpdate.
     void fixedUpdate(float dt);
+    // A kinematic object (BodyType::Kinematic) gets to this transform by the end of the next
+    // fixedUpdate(dt), pushing dynamic bodies out of its way.
+    void moveKinematic(VoxelObject& object, glm::vec3 position, glm::quat rotation, float dt);
 
     // ignore: an object to skip (e.g. the vehicle casting the ray).
     std::optional<SceneHit> raycast(glm::vec3 origin, glm::vec3 dir, float maxDistance, const VoxelObject* ignore = nullptr);
