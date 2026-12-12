@@ -10,6 +10,7 @@ void logDriverInfo() {
     log::info("Vendor: ", reinterpret_cast<const char*>(glGetString(GL_VENDOR)));
 }
 
+#ifdef VOXEL_DEBUG
 static void GLAPIENTRY onMessage(GLenum, GLenum type, GLuint id, GLenum severity, GLsizei,
                                  const GLchar* message, const void*) {
     if (severity == GL_DEBUG_SEVERITY_NOTIFICATION) return;
@@ -18,6 +19,7 @@ static void GLAPIENTRY onMessage(GLenum, GLenum type, GLuint id, GLenum severity
     else
         log::warn("GL [", id, "] ", message);
 }
+#endif
 
 void initDebugOutput() {
 #ifdef VOXEL_DEBUG

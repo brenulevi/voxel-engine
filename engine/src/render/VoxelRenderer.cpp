@@ -131,8 +131,8 @@ VoxelRenderer::VoxelRenderer(const std::string& shaderDir)
       m_shadowFrontShader(shaderDir + "/voxel.vert", shaderDir + "/voxel_shadow_front.frag"),
       m_countShader(shaderDir + "/voxel.vert", shaderDir + "/voxel_count.frag"),
       m_coarseShader(shaderDir + "/voxel.vert", shaderDir + "/voxel_coarse.frag"),
-      m_ssaoTemporalShader(shaderDir + "/fullscreen.vert", shaderDir + "/ssao_temporal.frag"),
-      m_particleShader(shaderDir + "/particle.vert", shaderDir + "/particle.frag") {
+      m_particleShader(shaderDir + "/particle.vert", shaderDir + "/particle.frag"),
+      m_ssaoTemporalShader(shaderDir + "/fullscreen.vert", shaderDir + "/ssao_temporal.frag") {
     glCreateBuffers(1, &m_cubeVbo);
     glNamedBufferStorage(m_cubeVbo, sizeof(kCubeVerts), kCubeVerts, 0);
     glCreateBuffers(1, &m_cubeEbo);
