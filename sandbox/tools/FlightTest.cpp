@@ -1,6 +1,6 @@
 // Headless flight-model checks: no window, just the Scene, Jolt and the airplane.
 //   flighttest            all scenarios
-//   flighttest <name>     one of: trim, takeoff, stall, roll, rolls, inverted, barrel, damage, aim, turn, climb
+//   flighttest <name>     one of: trim, takeoff, stall, roll, rolls, inverted, barrel, invaim, track, damage, aim, turn, climb
 #include "MouseAimPilot.h"
 #include "vehicles/Airplane.h"
 #include <optional>
@@ -77,8 +77,8 @@ struct Sim {
         std::printf("[step %.2f ms] ", steps ? stepMs / steps : 0.0);
         if (aim) { // how far the nose is from the aim
             const glm::vec3 nose = plane->rotation * glm::vec3(0, 0, -1);
-            std::printf("noseErr=%5.2f (pitch %5.2f yaw %5.2f trim %5.2f hold %d) ", glm::degrees(std::acos(glm::clamp(glm::dot(nose, glm::normalize(*aim)), -1.0f, 1.0f))),
-                        glm::degrees(pilot.lastPitchError), glm::degrees(pilot.lastYawError), pilot.lastPitchTrim, pilot.holdingBank());
+            std::printf("noseErr=%5.2f (pitch %5.2f yaw %5.2f roll %6.1f trim %5.2f hold %d push %d) ", glm::degrees(std::acos(glm::clamp(glm::dot(nose, glm::normalize(*aim)), -1.0f, 1.0f))),
+                        glm::degrees(pilot.lastPitchError), glm::degrees(pilot.lastYawError), glm::degrees(pilot.lastRollError), pilot.lastPitchTrim, pilot.holdingBank(), pilot.lastPushing);
         }
         const_cast<Sim*>(this)->stepMs = 0.0;
         const_cast<Sim*>(this)->steps = 0;
@@ -163,6 +163,50 @@ void inverted() {
     s.run(15.0f, nullptr, 1.0f);
 }
 
+// Inverted, then the aim moves 35 deg towards the ground (above the canopy): it should just pull
+// (a split-S like dive), not roll upright first. Then 25 deg towards the sky: push, stay inverted.
+void invertedAim() {
+    std::puts("== inverted aim: roll inverted by hand, then aim 35 deg down (pull), then 10 deg up (push) ==");
+    Sim s({0, 1200, 0}, 70.0f, 0.9f);
+    s.aim = s.plane->rotation * glm::vec3(0, 0, -1);
+    s.keyRoll = 1.0f;
+    s.run(6.0f, [](Sim& x) { if (std::abs(x.airplane->telemetry().bank) > glm::radians(172.0f)) x.keyRoll = 0.0f; }, 1.0f);
+    s.keyRoll = 0.0f;
+    s.run(3.0f, nullptr, 1.0f);
+    auto dir = [](float pitchDeg) { const float p = glm::radians(pitchDeg); return glm::vec3(0.0f, std::sin(p), -std::cos(p)); };
+    std::puts("-- aim 35 deg down --");
+    s.aim = dir(-35);
+    float minAbsBank = 3.2f;
+    s.run(5.0f, [&](Sim& x) { minAbsBank = std::min(minAbsBank, std::abs(x.airplane->telemetry().bank)); }, 0.5f);
+    std::printf("closest to upright while pulling down: %.0f deg of bank (180 = stayed inverted)\n", glm::degrees(minAbsBank));
+    std::puts("-- aim 10 deg up --");
+    s.aim = dir(10);
+    s.run(10.0f, nullptr, 1.0f);
+}
+
+// Following a moving aim: it sweeps right on the horizon at 8.6 deg/s (a gentle steady turn, as when
+// the player drags the mouse slowly). The bank should settle, not hunt.
+void track() {
+    std::puts("== track: aim sweeps right at 0.15 rad/s on the horizon for 25 s ==");
+    Sim s({0, 600, 0}, 55.0f, 0.8f);
+    float yaw = 0.0f, sum = 0.0f, sum2 = 0.0f, maxErr = 0.0f;
+    int n = 0;
+    s.aim = glm::vec3(0, 0, -1);
+    s.run(25.0f, [&](Sim& x) {
+        yaw += 0.15f / 60.0f;
+        x.aim = glm::vec3(std::sin(yaw), 0.0f, -std::cos(yaw));
+        if (x.t > 8.0f) {
+            const float b = x.airplane->telemetry().bank;
+            sum += b; sum2 += b * b; ++n;
+            const glm::vec3 nose = x.plane->rotation * glm::vec3(0, 0, -1);
+            maxErr = std::max(maxErr, std::acos(glm::clamp(glm::dot(nose, *x.aim), -1.0f, 1.0f)));
+        }
+    }, 1.0f);
+    const float mean = sum / n;
+    std::printf("bank after 8 s: mean %.1f deg, wobble (std dev) %.1f deg, nose off the aim up to %.1f deg\n",
+                glm::degrees(mean), glm::degrees(std::sqrt(std::max(sum2 / n - mean * mean, 0.0f))), glm::degrees(maxErr));
+}
+
 // Barrel roll: mouse aim on, hold pull and roll together for a full turn of bank, let go.
 void barrel() {
     std::puts("== barrel roll: mouse aim on, half pull + full right roll until 360 deg of roll, let go ==");
@@ -234,6 +278,8 @@ int main(int argc, char** argv) {
     if (want("rolls")) rolls();
     if (want("inverted")) inverted();
     if (want("barrel")) barrel();
+    if (want("invaim")) invertedAim();
+    if (want("track")) track();
     if (want("aim")) aim();
     if (want("turn")) turn();
     if (want("climb")) climb();

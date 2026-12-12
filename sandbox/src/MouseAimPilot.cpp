@@ -3,10 +3,12 @@
 #include <cmath>
 
 namespace {
+constexpr float kPi = 3.14159265f;
 float smooth01(float a, float b, float x) {
     const float t = std::clamp((x - a) / (b - a), 0.0f, 1.0f);
     return t * t * (3.0f - 2.0f * t);
 }
+float wrap(float a) { return std::remainder(a, 2.0f * kPi); }
 } // namespace
 
 game::AirplaneControls MouseAimPilot::fly(const State& s, glm::vec3 aim, float dt, Manual manual) {
@@ -27,36 +29,11 @@ game::AirplaneControls MouseAimPilot::fly(const State& s, glm::vec3 aim, float d
     const glm::vec3 upLocal = inv * glm::vec3(0, 1, 0);
     const float bank = -std::atan2(upLocal.x, upLocal.y);
 
-    // Heading error between nose and aim in the world horizontal plane (+ = aim to the right).
-    const glm::vec3 noseW = s.rotation * glm::vec3(0, 0, -1), aimW = glm::normalize(aim);
-    const glm::vec2 nf(noseW.x, noseW.z), af(aimW.x, aimW.z);
-    float headingErr = 0.0f;
-    if (glm::dot(nf, nf) > 1e-4f && glm::dot(af, af) > 1e-4f)
-        headingErr = std::atan2(nf.x * af.y - nf.y * af.x, glm::dot(nf, af));
-    const float flat = std::min(glm::length(nf), glm::length(af)); // heading means little near vertical
+    // Aim errors in the airplane's own frame: above the nose (stick) and right of it (rudder).
+    const float pitchErrNose = std::atan2(d.y, std::max(-d.z, 0.05f));
+    const float yawErr = std::atan2(d.x, std::max(-d.z, 0.05f));
 
-    // Desired bank. Small errors: a coordinated turn banked in proportion to the heading error
-    // (wings level when the heading matches). Big errors: roll until the aim is straight above the
-    // cockpit, so pulling the stick swings the nose right onto it.
-    const float turnBank = std::clamp(k.bankPerHeading * headingErr * smooth01(0.1f, 0.4f, flat), -k.maxBank, k.maxBank);
-    float overheadErr = std::atan2(d.x, d.y);                         // roll that puts the aim overhead
-    if (d.y < 0.0f && off < 1.1f) overheadErr = std::atan2(d.x, 0.35f); // small dives: push, don't roll inverted
-    const float maxBank = off > 1.6f ? 1.6f : k.maxBank;
-    const float overheadBank = std::clamp(bank + overheadErr, -maxBank, maxBank);
-    const float big = smooth01(0.25f, 0.8f, off);
-
-    // Turning (the aim is mostly to the side): bank to turn, and pull only to hold the nose at the
-    // aim's height above the horizon, like a pilot flying a level or climbing turn. Vertical
-    // maneuvers (the aim mostly above or below): roll it overhead and pull to it.
-    const float noseElev = std::asin(std::clamp(noseW.y, -1.0f, 1.0f));
-    const float elevErr = std::asin(std::clamp(aimW.y, -1.0f, 1.0f)) - noseElev;
-    const float elevRate = m_hasPrev && dt > 0.0f ? (noseElev - m_prevElev) / dt : 0.0f;
-    m_prevElev = noseElev;
-    m_hasPrev = true;
-    const float turning = smooth01(0.06f, 0.2f, std::abs(headingErr) * flat) * (1.0f - smooth01(0.35f, 0.8f, std::abs(elevErr)));
-
-    // Bank hold: the player rolled by hand, so keep their bank (any bank, inverted included)
-    // while the aim stays near the nose; moving the aim well away hands the wings back to the aim.
+    // Bank hold: the player rolled by hand, so keep their bank while the aim stays near the nose.
     if (manual.roll) {
         m_hold = true;
         m_holdBank = bank;
@@ -64,55 +41,78 @@ game::AirplaneControls MouseAimPilot::fly(const State& s, glm::vec3 aim, float d
         m_hold = false;
     }
     const bool hold = m_hold || manual.roll;
-    // Holding a bank, small sideways errors are flown like a pilot would: tilt the lift a little
-    // towards the aim (rolling the other way when inverted, as the lift then points the other way).
-    const float yawErr = std::atan2(d.x, std::max(-d.z, 0.05f));
-    const float holdTarget = m_holdBank + (manual.roll ? 0.0f : std::clamp(4.0f * yawErr * std::cos(bank), -0.3f, 0.3f));
-    float bankErr = hold ? holdTarget - bank : glm::mix(glm::mix(turnBank, overheadBank, big), turnBank, turning) - bank;
-    bankErr = std::remainder(bankErr, 6.2831853f);
 
-    // Pitch error: the aim's angle above the nose in the airplane's plane of symmetry.
-    // Holding a bank it puts the flight path on the aim rather than the nose: inverted the nose has
-    // to ride several degrees high for level flight, and the aim stays where the airplane goes.
-    float pitchErr = std::atan2(d.y, std::max(-d.z, 0.05f));
-    if (hold && speed > 20.0f) pitchErr += alpha; // flight path = nose - alpha, in the plane of symmetry
-    const float pullPlane = k.pitchGain * pitchErr;
-    // In a bank only cos(bank) of the pull lifts the nose, so pull that much harder; an integral
-    // finds the extra back pressure a level turn needs.
-    const float cosBank = std::max(std::cos(bank), 0.35f);
-    if (turning > 0.5f) m_turnPull = std::clamp(m_turnPull + k.turnHoldI * elevErr * dt, -0.3f, 0.5f);
-    else m_turnPull *= std::exp(-dt * 1.5f);
-    const float pullTurn = (k.elevGain * elevErr - k.elevDamping * elevRate) / cosBank + m_turnPull;
-    float pull = hold ? pullPlane : glm::mix(pullPlane, pullTurn, turning);
+    // 1. Far: roll the aim onto the lift line, the shortest way. Overhead means pull; under the
+    // floor means push, which it only does for close aims below the floor (negative G is weak). A little hysteresis keeps it from flipping between the two.
+    // The lift line also carries the airplane's weight, so it aims the lift a little above the aim
+    // (by the world's up, seen from the cockpit): a hard turn then banks a touch less than 90 deg
+    // and holds its height instead of letting the nose sag.
+    const glm::vec3 dl = d + upLocal * (k.weightBias * smooth01(0.2f, 0.8f, off)); // (none close to the aim, where it would swing the line)
+    const float rollOver = std::atan2(dl.x, dl.y);   // roll that puts the aim overhead
+    const float rollUnder = std::atan2(-d.x, -d.y);  // roll that puts it under the floor
+    {
+        const float costOver = std::abs(rollOver);
+        const float costUnder = std::abs(rollUnder) + k.pushPenalty + (m_pushing ? -0.2f : 0.2f);
+        // Pushing is for putting the nose down onto an aim that is already roughly below the floor,
+        // never for turning: so only with a small roll.
+        m_pushing = off < k.pushMax + (m_pushing ? 0.1f : 0.0f) && std::abs(rollUnder) < k.pushMaxRoll && costUnder < costOver;
+    }
+    const float rollFar = m_pushing ? rollUnder : rollOver;
 
-    // Only pull hard once the wings are where they should be; while rolling, hold light back
-    // pressure (or push, for a dive) so the nose doesn't just rise.
-    // (Not while the player rolls or holds a bank: the nose stays on the aim through it.)
-    const float gate = hold ? 1.0f : 1.0f - smooth01(k.rollGateStart, k.rollGateEnd, std::abs(bankErr));
+    // 2. Near: level the wings, or hold the player's bank. Upright, unless the player rolled it
+    // upside down: then it stays inverted until it comes upright again (a split-S it flew by itself
+    // ends upright). Tilt the lift a little towards the aim (the other way round when inverted,
+    // because the lift then points the other way) so small sideways errors turn the airplane.
+    if (manual.roll) m_inverted = std::abs(bank) > 1.92f;
+    else if (std::abs(bank) < 1.22f) m_inverted = false;
+    const float level = hold ? m_holdBank : (m_inverted ? (bank >= 0.0f ? kPi : -kPi) : 0.0f);
+    // (With a lead on how fast the sideways error grows, so following a moving aim settles into a
+    // steady bank instead of hunting.)
+    const float yawRate = m_hasPrev && dt > 0.0f ? (yawErr - m_prevYawErr) / dt : 0.0f;
+    m_yawErrRate += (std::clamp(yawRate, -3.0f, 3.0f) - m_yawErrRate) * (1.0f - std::exp(-dt * 10.0f));
+    m_prevYawErr = yawErr;
+    m_hasPrev = true;
+    // Inverted it pushes with much less authority, so it tilts gently there.
+    const float cb = std::cos(bank);
+    const float tiltMax = cb >= 0.0f ? k.maxLiftTilt : 0.3f;
+    const float tiltGain = cb >= 0.0f ? k.liftTilt * (yawErr + k.liftTiltLead * m_yawErrRate) : 0.5f * k.liftTilt * yawErr;
+    const float tilt = manual.roll ? 0.0f : std::clamp(tiltGain * cb, -tiltMax, tiltMax);
+    const float rollNear = wrap(level + tilt - bank);
+
+    // Blend: far rule once the aim is clearly off the nose (wider while holding a bank).
+    const float far = hold ? smooth01(k.holdRelease * 0.6f, k.holdRelease, off - std::abs(alpha))
+                           : smooth01(k.nearStart, k.nearEnd, off);
+    const float rollErr = far > 0.999f ? rollFar : far < 0.001f ? rollNear : wrap(rollNear + far * wrap(rollFar - rollNear));
+
+    // Stick: bring the aim onto the nose in the plane of symmetry. Near the aim, inverted or holding
+    // a bank, it puts the flight path there instead (the nose rides alpha high, so level stays level).
+    float pitchErr = pitchErrNose;
+    if ((hold || m_inverted) && speed > 20.0f) pitchErr += alpha * (1.0f - far);
+    float pull = k.pitchGain * pitchErr;
+    // Roll first, pull second: while the aim is still well off the lift line only light stick.
+    const float gate = hold ? 1.0f : 1.0f - smooth01(k.rollGateStart, k.rollGateEnd, std::abs(rollErr) * far);
     pull = glm::mix(std::clamp(pull, -k.rollingPull, k.rollingPull), pull, gate);
 
-    // Near the aim an integral learns the steady stick and rudder that keep the nose on it.
-    // Holding a bank (inverted, knife edge) it needs much more steady stick, so it learns more,
-    // faster, over a wider cone.
-    const bool near = off < (m_hold ? 0.2f : 0.06f) && !manual.roll;
+    // Near the aim an integral learns the steady stick and rudder that hold the nose on it
+    // (much more of it inverted). It bleeds away during big maneuvers.
+    const bool near = far < 0.5f && !manual.roll && !manual.pitch;
     const float leak = near ? 1.0f : std::exp(-dt * 2.0f);
-    const float trimMax = m_hold ? 0.9f : 0.4f, trimRate = m_hold ? 3.0f * k.trimRate : k.trimRate;
-    m_pitchTrim = std::clamp(m_pitchTrim * leak + (near ? trimRate * k.pitchGain * pitchErr * dt : 0.0f), -trimMax, trimMax);
-    m_yawTrim = std::clamp(m_yawTrim * leak + (near ? k.trimRate * k.yawGain * yawErr * dt : 0.0f), -0.3f, 0.3f);
+    m_pitchTrim = std::clamp(m_pitchTrim * leak + (near ? k.trimRate * pitchErr * dt : 0.0f), -0.9f, 0.9f);
+    m_yawTrim = std::clamp(m_yawTrim * leak + (near ? 0.5f * k.trimRate * yawErr * dt : 0.0f), -0.3f, 0.3f);
 
     c.pitch = std::clamp(pull + m_pitchTrim - k.pitchDamping * w.x, -1.0f, 1.0f);
-    c.pitch = std::min(c.pitch, (k.maxAlpha - alpha) * 8.0f); // never pulls into a stall by itself
-    c.pitch = std::max(c.pitch, (-k.maxAlpha - alpha) * 8.0f); // nor pushes into one (inverted)
-    c.roll = std::clamp(k.rollGain * bankErr - k.rollDamping * -w.z, -1.0f, 1.0f);
+    c.pitch = std::min(c.pitch, (k.maxAlpha - alpha) * 8.0f);  // never pulls into a stall by itself
+    c.pitch = std::max(c.pitch, (-k.maxAlpha - alpha) * 8.0f); // nor pushes into one
+    c.roll = std::clamp(k.rollGain * rollErr - k.rollDamping * -w.z, -1.0f, 1.0f);
     // Rudder: coordinate (cancel sideslip); point the nose with it only for the last few degrees.
-    // Holding a bank, the rudder also points the nose sideways onto the aim (no rolling to turn).
     const float fine = 1.0f - smooth01(hold ? 0.1f : 0.03f, hold ? 0.3f : 0.12f, off);
     c.yaw = std::clamp(k.slipGain * slip + fine * k.yawGain * yawErr + m_yawTrim + k.yawDamping * w.y, -1.0f, 1.0f);
 
-    lastBankError = bankErr;
+    lastRollError = rollErr;
     lastPullGate = gate;
     lastPitchError = pitchErr;
     lastYawError = yawErr;
     lastPitchTrim = m_pitchTrim;
+    lastPushing = m_pushing;
     return c;
 }
