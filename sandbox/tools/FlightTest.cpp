@@ -1,6 +1,6 @@
 // Headless flight-model checks: no window, just the Scene, Jolt and the airplane.
 //   flighttest            all scenarios
-//   flighttest <name>     one of: trim, takeoff, stall, roll, rolls, inverted, barrel, invaim, track, damage, aim, turn, climb
+//   flighttest <name>     one of: trim, takeoff, stall, roll, rolls, inverted, barrel, invaim, track, settle, damage, aim, turn, climb
 #include "MouseAimPilot.h"
 #include "vehicles/Airplane.h"
 #include <optional>
@@ -207,6 +207,45 @@ void track() {
                 glm::degrees(mean), glm::degrees(std::sqrt(std::max(sum2 / n - mean * mean, 0.0f))), glm::degrees(maxErr));
 }
 
+// Settling: still aims a few degrees off the nose, all around it, from level flight. It should get
+// there and stop, not rock its wings left and right around the aim.
+void settleOne() {
+    Sim s({0, 1500, 0}, 60.0f, 0.8f);
+    const float a = glm::radians(45.0f), o = glm::radians(15.0f);
+    s.aim = glm::normalize(glm::vec3(std::sin(o) * std::sin(a), std::sin(o) * std::cos(a), -std::cos(o)));
+    s.run(12.0f, nullptr, 0.25f);
+}
+void settle() {
+    std::puts("== settle: still aims 3..25 deg off the nose in 8 directions, at 40, 60 and 90 m/s; last 4 s of 12 ==");
+    int bad = 0;
+    for (float speed : {40.0f, 60.0f, 90.0f})
+    for (float offDeg : {3.0f, 8.0f, 15.0f, 25.0f}) {
+        for (int dirIdx = 0; dirIdx < 8; ++dirIdx) {
+            Sim s({0, 1500, 0}, speed, speed > 70.0f ? 1.0f : 0.8f);
+            const float a = glm::radians(45.0f * dirIdx), o = glm::radians(offDeg); // 0 = up, 90 = right
+            glm::vec3 aimDir = glm::normalize(glm::vec3(std::sin(o) * std::sin(a), std::sin(o) * std::cos(a), -std::cos(o)));
+            s.aim = aimDir;
+            float rollRms = 0.0f, maxErr = 0.0f;
+            int n = 0;
+            for (int i = 0; i < 12 * 60; ++i) {
+                s.run(1.0f / 60.0f, nullptr, 1e9f);
+                if (i >= 8 * 60) {
+                    const float p = (glm::inverse(s.plane->rotation) * s.scene.physics().angularVelocity(s.plane->physicsBody)).z;
+                    rollRms += p * p; ++n;
+                    const glm::vec3 nose = s.plane->rotation * glm::vec3(0, 0, -1);
+                    maxErr = std::max(maxErr, std::acos(glm::clamp(glm::dot(nose, aimDir), -1.0f, 1.0f)));
+                }
+            }
+            rollRms = std::sqrt(rollRms / n);
+            const bool ok = glm::degrees(rollRms) < 3.0f && glm::degrees(maxErr) < 2.0f;
+            bad += !ok;
+            if (!ok) std::printf("%2.0f m/s off %4.0f dir %3d: roll rate rms %5.1f deg/s, nose off aim up to %5.1f deg %s\n",
+                        speed, offDeg, 45 * dirIdx, glm::degrees(rollRms), glm::degrees(maxErr), "  <-- rocking / not there");
+        }
+    }
+    std::printf("settle: %d of 96 cases rock or miss\n", bad);
+}
+
 // Barrel roll: mouse aim on, hold pull and roll together for a full turn of bank, let go.
 void barrel() {
     std::puts("== barrel roll: mouse aim on, half pull + full right roll until 360 deg of roll, let go ==");
@@ -280,6 +319,8 @@ int main(int argc, char** argv) {
     if (want("barrel")) barrel();
     if (want("invaim")) invertedAim();
     if (want("track")) track();
+    if (want("settle")) settle();
+    if (want("settle1")) settleOne();
     if (want("aim")) aim();
     if (want("turn")) turn();
     if (want("climb")) climb();

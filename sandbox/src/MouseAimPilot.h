@@ -35,9 +35,8 @@ public:
         float rollGateStart = 0.25f;   // roll error (rad) under which it pulls fully
         float rollGateEnd = 0.8f;      // roll error over which it only holds light stick
         float rollingPull = 0.15f;     // stick it may hold while still rolling
-        float liftTilt = 6.0f;         // near the aim: bank (rad) per rad of sideways error ...
+        float liftTilt = 2.0f;         // near the aim: bank (rad) per rad of sideways error ...
         float maxLiftTilt = 0.7f;      // ... up to this much
-        float liftTiltLead = 0.3f;     // s: ... leading the error by its rate
         float weightBias = 0.2f;       // far: lift aimed this much (of world up) above the aim
         float slipGain = 4.0f;         // rudder per rad of sideslip (coordination)
         float yawGain = 1.5f;          // rudder for the last few degrees onto the aim
@@ -56,8 +55,7 @@ public:
     game::AirplaneControls fly(const State& s, glm::vec3 aim, float dt) { return fly(s, aim, dt, Manual{}); }
     void reset() {
         m_pitchTrim = m_yawTrim = 0.0f;
-        m_hold = m_pushing = m_inverted = m_hasPrev = false;
-        m_yawErrRate = 0.0f;
+        m_hold = m_pushing = m_inverted = false;
     }
     bool holdingBank() const { return m_hold; }
 
@@ -71,6 +69,4 @@ private:
     float m_holdBank = 0.0f;
     bool m_pushing = false;    // far from the aim: aim under the floor (push) instead of overhead
     bool m_inverted = false;   // near the aim: level upside down (the player rolled it there)
-    float m_prevYawErr = 0.0f, m_yawErrRate = 0.0f;
-    bool m_hasPrev = false;
 };

@@ -66,16 +66,10 @@ game::AirplaneControls MouseAimPilot::fly(const State& s, glm::vec3 aim, float d
     if (manual.roll) m_inverted = std::abs(bank) > 1.92f;
     else if (std::abs(bank) < 1.22f) m_inverted = false;
     const float level = hold ? m_holdBank : (m_inverted ? (bank >= 0.0f ? kPi : -kPi) : 0.0f);
-    // (With a lead on how fast the sideways error grows, so following a moving aim settles into a
-    // steady bank instead of hunting.)
-    const float yawRate = m_hasPrev && dt > 0.0f ? (yawErr - m_prevYawErr) / dt : 0.0f;
-    m_yawErrRate += (std::clamp(yawRate, -3.0f, 3.0f) - m_yawErrRate) * (1.0f - std::exp(-dt * 10.0f));
-    m_prevYawErr = yawErr;
-    m_hasPrev = true;
     // Inverted it pushes with much less authority, so it tilts gently there.
     const float cb = std::cos(bank);
     const float tiltMax = cb >= 0.0f ? k.maxLiftTilt : 0.3f;
-    const float tiltGain = cb >= 0.0f ? k.liftTilt * (yawErr + k.liftTiltLead * m_yawErrRate) : 0.5f * k.liftTilt * yawErr;
+    const float tiltGain = (cb >= 0.0f ? k.liftTilt : 0.75f * k.liftTilt) * yawErr;
     const float tilt = manual.roll ? 0.0f : std::clamp(tiltGain * cb, -tiltMax, tiltMax);
     const float rollNear = wrap(level + tilt - bank);
 
