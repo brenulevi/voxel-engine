@@ -10,6 +10,9 @@
 //   3. rudder keeps the turn coordinated (no sideslip) instead of skidding the nose around,
 //   4. near the aim, level the wings and hold the nose on it with a small trim integral.
 // It never pulls past maxAlpha on its own, so it does not stall the airplane.
+// Bank hold: once the player rolls with the keys, it keeps the bank they left (inverted too) and
+// steers the nose to aim in the airplane's own frame (stick in the plane of symmetry, rudder
+// sideways), until the aim is moved well away from the nose; then it flies the aim as above.
 class MouseAimPilot {
 public:
     struct State {
@@ -33,21 +36,31 @@ public:
         float yawDamping = 0.5f;
         float maxAlpha = 0.19f;        // rad: pulls no harder than this angle of attack (stall ~0.26)
         float trimRate = 0.5f;         // 1/s
+        float holdRelease = 0.26f;     // rad: bank hold ends once the aim is this far from the nose
     } gains;
+    // Axes the player holds this step (keys override those outputs).
+    struct Manual {
+        bool pitch = false, roll = false;
+    };
 
     // Stick and rudder (pitch, roll, yaw) for this fixed step; throttle, flaps and brakes untouched.
-    game::AirplaneControls fly(const State& s, glm::vec3 aim, float dt);
+    game::AirplaneControls fly(const State& s, glm::vec3 aim, float dt, Manual manual);
+    game::AirplaneControls fly(const State& s, glm::vec3 aim, float dt) { return fly(s, aim, dt, Manual{}); }
     void reset() {
         m_pitchTrim = m_yawTrim = m_turnPull = 0.0f;
         m_hasPrev = false;
+        m_hold = false;
     }
+    bool holdingBank() const { return m_hold; }
 
     // Debug readout of the last step.
-    float lastBankError = 0.0f, lastPullGate = 0.0f;
+    float lastBankError = 0.0f, lastPullGate = 0.0f, lastPitchError = 0.0f, lastYawError = 0.0f, lastPitchTrim = 0.0f;
 
 private:
     float m_pitchTrim = 0.0f, m_yawTrim = 0.0f;
     float m_turnPull = 0.0f;   // learned back pressure for the current turn
     float m_prevElev = 0.0f;   // nose height last step (for its rate)
     bool m_hasPrev = false;
+    bool m_hold = false;       // bank hold after a manual roll
+    float m_holdBank = 0.0f;
 };

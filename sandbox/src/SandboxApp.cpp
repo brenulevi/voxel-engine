@@ -415,7 +415,21 @@ void SandboxApp::flyMouseAim(float dt) {
     st.rotation = m_plane->rotation;
     st.angularVelocity = glm::inverse(m_plane->rotation) * ph.angularVelocity(m_plane->physicsBody);
     st.velocity = ph.linearVelocity(m_plane->physicsBody);
-    const game::AirplaneControls a = m_aimPilot.fly(st, aimDirection(), dt);
+    // Letting go of the stick keys leaves the airplane where the player flew it: after pulling or
+    // pushing by hand (or when the nose ended up far from the aim) the aim moves to the nose instead
+    // of the airplane swinging back to the old aim. A plain roll keeps the aim (the pilot held the
+    // nose on it), so rolling inverted from level flight stays level.
+    const bool manualPitch = std::abs(m_keyStick.pitch) > 0.01f, manualRoll = std::abs(m_keyStick.roll) > 0.01f;
+    const glm::vec3 nose = m_plane->rotation * glm::vec3(0, 0, -1);
+    const bool released = (m_manualPitch || m_manualRoll) && !manualPitch && !manualRoll;
+    if (released && (m_manualPitchUsed || glm::dot(nose, aimDirection()) < std::cos(0.12f))) {
+        m_aimYaw = std::atan2(-nose.x, -nose.z);
+        m_aimPitch = std::clamp(std::asin(std::clamp(nose.y, -1.0f, 1.0f)), glm::radians(-85.0f), glm::radians(85.0f));
+    }
+    m_manualPitchUsed = (m_manualPitchUsed && (manualPitch || manualRoll)) || manualPitch;
+    m_manualPitch = manualPitch;
+    m_manualRoll = manualRoll;
+    const game::AirplaneControls a = m_aimPilot.fly(st, aimDirection(), dt, {.pitch = manualPitch, .roll = manualRoll});
     auto& c = m_airplane->controls;
     auto pick = [](float key, float pilot) { return std::abs(key) > 0.01f ? key : pilot; };
     c.pitch = pick(m_keyStick.pitch, a.pitch);
@@ -1683,6 +1697,7 @@ void SandboxApp::onImGui() {
     ImGui::SeparatorText("Controls");
     ImGui::TextUnformatted("Airplane: Mouse: aim (the plane flies to the circle)  |  C (hold): look around\n"
                            "Shift/Ctrl throttle  |  W/S, A/D, Q/E override pitch, roll, rudder\n"
+                           "A/D roll: the bank stays (inverted too) until you move the aim away  |  S+A/D: barrel roll\n"
                            "B or Space: brakes  |  F: flaps  |  M: keyboard flying / mouse aim\n"
                            "G: spawn in the air  |  H: back to the runway  |  V: free fly camera (debug)\n"
                            "Fly camera: Mouse: look  |  WASD: move  |  Q/E: down/up\n"

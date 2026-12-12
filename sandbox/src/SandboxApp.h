@@ -122,6 +122,8 @@ private:
     void flyMouseAim(float dt);
     MouseAimPilot m_aimPilot;
     game::AirplaneControls m_keyStick; // stick and rudder from the keys this frame
+    bool m_manualPitch = false, m_manualRoll = false; // stick keys held last fixed step
+    bool m_manualPitchUsed = false;                   // pitch key held since the stick keys were last all released
     void updateAimCamera(float alpha);
     void drawAimMarkers();
 

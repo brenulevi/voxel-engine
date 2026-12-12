@@ -1,6 +1,6 @@
 // Headless flight-model checks: no window, just the Scene, Jolt and the airplane.
 //   flighttest            all scenarios
-//   flighttest <name>     one of: trim, takeoff, stall, roll, rolls, damage, aim, turn, climb
+//   flighttest <name>     one of: trim, takeoff, stall, roll, rolls, inverted, barrel, damage, aim, turn, climb
 #include "MouseAimPilot.h"
 #include "vehicles/Airplane.h"
 #include <optional>
@@ -22,7 +22,8 @@ struct Sim {
     std::unique_ptr<Airplane> airplane;
     std::optional<glm::vec3> aim; // when set, the game's mouse-aim pilot flies towards it
     MouseAimPilot pilot;
-    float keyRoll = 0.0f;         // held roll key on top of mouse aim (overrides the pilot's roll)
+    float keyRoll = 0.0f, keyPitch = 0.0f; // held stick keys on top of mouse aim (override the pilot)
+    bool wasManual = false, pitchUsed = false;
     float t = 0.0f;
     double stepMs = 0.0;
     int steps = 0;
@@ -49,9 +50,16 @@ struct Sim {
                 st.rotation = plane->rotation;
                 st.angularVelocity = glm::inverse(plane->rotation) * ph.angularVelocity(plane->physicsBody);
                 st.velocity = ph.linearVelocity(plane->physicsBody);
-                const AirplaneControls c = this->pilot.fly(st, *aim, dt);
-                airplane->controls.pitch = c.pitch;
-                airplane->controls.roll = std::abs(keyRoll) > 0.01f ? keyRoll : c.roll;
+                const bool mp = std::abs(keyPitch) > 0.01f, mr = std::abs(keyRoll) > 0.01f;
+                // As the game: on letting go, the aim moves to the nose after a manual pull or push,
+                // or when the nose is far from it.
+                const glm::vec3 nose = plane->rotation * glm::vec3(0, 0, -1);
+                if (wasManual && !mp && !mr && (pitchUsed || glm::dot(nose, glm::normalize(*aim)) < std::cos(0.12f))) aim = nose;
+                pitchUsed = (pitchUsed && (mp || mr)) || mp;
+                wasManual = mp || mr;
+                const AirplaneControls c = this->pilot.fly(st, *aim, dt, {.pitch = mp, .roll = mr});
+                airplane->controls.pitch = mp ? keyPitch : c.pitch;
+                airplane->controls.roll = mr ? keyRoll : c.roll;
                 airplane->controls.yaw = c.yaw;
             }
             airplane->fixedUpdate(scene, *plane, dt, [](float, float) { return 0.0f; });
@@ -69,7 +77,8 @@ struct Sim {
         std::printf("[step %.2f ms] ", steps ? stepMs / steps : 0.0);
         if (aim) { // how far the nose is from the aim
             const glm::vec3 nose = plane->rotation * glm::vec3(0, 0, -1);
-            std::printf("noseErr=%5.2f ", glm::degrees(std::acos(glm::clamp(glm::dot(nose, glm::normalize(*aim)), -1.0f, 1.0f))));
+            std::printf("noseErr=%5.2f (pitch %5.2f yaw %5.2f trim %5.2f hold %d) ", glm::degrees(std::acos(glm::clamp(glm::dot(nose, glm::normalize(*aim)), -1.0f, 1.0f))),
+                        glm::degrees(pilot.lastPitchError), glm::degrees(pilot.lastYawError), pilot.lastPitchTrim, pilot.holdingBank());
         }
         const_cast<Sim*>(this)->stepMs = 0.0;
         const_cast<Sim*>(this)->steps = 0;
@@ -138,6 +147,39 @@ void rolls() {
     }
 }
 
+// Inverted: mouse aim on, roll by hand to upside down, let go: it should stay inverted and level.
+void inverted() {
+    std::puts("== inverted: mouse aim on, roll right by hand to 180 deg, let go, hold 15 s ==");
+    Sim s({0, 800, 0}, 65.0f, 0.9f);
+    s.aim = s.plane->rotation * glm::vec3(0, 0, -1);
+    s.run(1.0f, nullptr, 1.0f);
+    s.keyRoll = 1.0f;
+    s.run(8.0f, [](Sim& x) {
+        if (std::abs(x.airplane->telemetry().bank) > glm::radians(172.0f)) x.keyRoll = 0.0f;
+        if (x.keyRoll == 0.0f && x.t > 0) return;
+    }, 1.0f);
+    s.keyRoll = 0.0f;
+    std::puts("-- held inverted --");
+    s.run(15.0f, nullptr, 1.0f);
+}
+
+// Barrel roll: mouse aim on, hold pull and roll together for a full turn of bank, let go.
+void barrel() {
+    std::puts("== barrel roll: mouse aim on, half pull + full right roll until 360 deg of roll, let go ==");
+    Sim s({0, 800, 0}, 70.0f, 1.0f);
+    s.aim = s.plane->rotation * glm::vec3(0, 0, -1);
+    s.run(1.0f, nullptr, 1.0f);
+    s.keyPitch = 0.5f;
+    s.keyRoll = 1.0f;
+    float rolled = 0.0f;
+    s.run(12.0f, [&](Sim& x) {
+        if (rolled > 6.2831853f) { x.keyPitch = x.keyRoll = 0.0f; return; }
+        rolled += -(glm::inverse(x.plane->rotation) * x.scene.physics().angularVelocity(x.plane->physicsBody)).z / 60.0f;
+    }, 0.5f);
+    std::printf("rolled %.0f deg\n", glm::degrees(rolled));
+    s.run(10.0f, nullptr, 1.0f);
+}
+
 void aim() {
     std::puts("== mouse aim: 90 deg right and 15 deg up, then 30 deg down, then straight back ==");
     Sim s({0, 600, 0}, 50.0f, 0.8f);
@@ -190,6 +232,8 @@ int main(int argc, char** argv) {
     if (want("roll")) roll();
     if (want("damage")) damage();
     if (want("rolls")) rolls();
+    if (want("inverted")) inverted();
+    if (want("barrel")) barrel();
     if (want("aim")) aim();
     if (want("turn")) turn();
     if (want("climb")) climb();
