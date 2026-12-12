@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <functional>
 #include <glm/gtc/quaternion.hpp>
 
@@ -215,9 +216,47 @@ void settleOne() {
     s.aim = glm::normalize(glm::vec3(std::sin(o) * std::sin(a), std::sin(o) * std::cos(a), -std::cos(o)));
     s.run(12.0f, nullptr, 0.25f);
 }
+// One 5 deg step per direction at 60 m/s: how the nose closes in (angle off the aim over time).
+void step5r() {
+    Sim s({0, 1500, 0}, 60.0f, 0.8f);
+    const float o = glm::radians(5.0f);
+    const glm::vec3 aimDir = glm::normalize(glm::vec3(std::sin(o), 0.0f, -std::cos(o)));
+    s.aim = aimDir;
+    for (int i = 0; i < 5 * 60; ++i) {
+        s.run(1.0f / 60.0f, nullptr, 1e9f);
+        if ((i + 1) % 15 == 0) {
+            const glm::vec3 d = glm::inverse(s.plane->rotation) * aimDir;
+            const auto& tm = s.airplane->telemetry();
+            const auto& c = s.airplane->controls;
+            std::printf("t=%4.2f above=%5.2f right=%5.2f bank=%6.1f slip=%5.2f hdg=%5.2f  stick p=%5.2f r=%5.2f y=%5.2f\n", s.t,
+                        glm::degrees(std::atan2(d.y, -d.z)), glm::degrees(std::atan2(d.x, -d.z)), glm::degrees(tm.bank),
+                        glm::degrees(std::asin(glm::clamp(-(glm::inverse(s.plane->rotation) * -tm.velocity).x / tm.airspeed, -1.0f, 1.0f))),
+                        glm::degrees(tm.heading), c.pitch, c.roll, c.yaw);
+        }
+    }
+}
+void step5() {
+    for (int dirIdx = 0; dirIdx < 8; dirIdx += 2) {
+        Sim s({0, 1500, 0}, 60.0f, 0.8f);
+        const float a = glm::radians(45.0f * dirIdx), o = glm::radians(5.0f);
+        const glm::vec3 aimDir = glm::normalize(glm::vec3(std::sin(o) * std::sin(a), std::sin(o) * std::cos(a), -std::cos(o)));
+        s.aim = aimDir;
+        std::printf("dir %3d:", 45 * dirIdx);
+        for (int i = 0; i < 6 * 60; ++i) {
+            s.run(1.0f / 60.0f, nullptr, 1e9f);
+            if ((i + 1) % 30 == 0) {
+                const glm::vec3 d = glm::inverse(s.plane->rotation) * aimDir;
+                std::printf(" %4.1f/%4.1f", glm::degrees(std::atan2(d.y, -d.z)), glm::degrees(std::atan2(d.x, -d.z)));
+            }
+        }
+        std::puts("   (aim above / right of the nose, deg, every 0.5 s)");
+    }
+}
+
 void settle() {
     std::puts("== settle: still aims 3..25 deg off the nose in 8 directions, at 40, 60 and 90 m/s; last 4 s of 12 ==");
     int bad = 0;
+    float timeSum[2] = {0, 0}, timeCount[2] = {0, 0}, worst = 0.0f;
     for (float speed : {40.0f, 60.0f, 90.0f})
     for (float offDeg : {3.0f, 8.0f, 15.0f, 25.0f}) {
         for (int dirIdx = 0; dirIdx < 8; ++dirIdx) {
@@ -225,10 +264,16 @@ void settle() {
             const float a = glm::radians(45.0f * dirIdx), o = glm::radians(offDeg); // 0 = up, 90 = right
             glm::vec3 aimDir = glm::normalize(glm::vec3(std::sin(o) * std::sin(a), std::sin(o) * std::cos(a), -std::cos(o)));
             s.aim = aimDir;
-            float rollRms = 0.0f, maxErr = 0.0f;
+            float rollRms = 0.0f, maxErr = 0.0f, tIn = -1.0f;
             int n = 0;
             for (int i = 0; i < 12 * 60; ++i) {
                 s.run(1.0f / 60.0f, nullptr, 1e9f);
+                {   // time until the nose is within 0.5 deg of the aim and stays there
+                    const glm::vec3 nose = s.plane->rotation * glm::vec3(0, 0, -1);
+                    const bool in = glm::degrees(std::acos(glm::clamp(glm::dot(nose, aimDir), -1.0f, 1.0f))) < 0.5f;
+                    if (!in) tIn = -1.0f;
+                    else if (tIn < 0.0f) tIn = float(i + 1) / 60.0f;
+                }
                 if (i >= 8 * 60) {
                     const float p = (glm::inverse(s.plane->rotation) * s.scene.physics().angularVelocity(s.plane->physicsBody)).z;
                     rollRms += p * p; ++n;
@@ -237,13 +282,18 @@ void settle() {
                 }
             }
             rollRms = std::sqrt(rollRms / n);
+            timeSum[offDeg > 10.0f ? 1 : 0] += tIn < 0.0f ? 12.0f : tIn;
+            timeCount[offDeg > 10.0f ? 1 : 0] += 1;
+            worst = std::max(worst, tIn < 0.0f ? 12.0f : tIn);
             const bool ok = glm::degrees(rollRms) < 3.0f && glm::degrees(maxErr) < 2.0f;
             bad += !ok;
+            if (std::getenv("SETTLE_ALL")) std::printf("  %2.0f m/s off %4.0f dir %3d: within 0.5 deg after %.1f s\n", speed, offDeg, 45 * dirIdx, tIn < 0.0f ? 12.0f : tIn);
             if (!ok) std::printf("%2.0f m/s off %4.0f dir %3d: roll rate rms %5.1f deg/s, nose off aim up to %5.1f deg %s\n",
                         speed, offDeg, 45 * dirIdx, glm::degrees(rollRms), glm::degrees(maxErr), "  <-- rocking / not there");
         }
     }
-    std::printf("settle: %d of 96 cases rock or miss\n", bad);
+    std::printf("settle: %d of 96 cases rock or miss; nose within 0.5 deg after %.1f s on average (aims 3-8 deg off), %.1f s (15-25 deg off), worst %.1f s\n",
+                bad, timeSum[0] / timeCount[0], timeSum[1] / timeCount[1], worst);
 }
 
 // Barrel roll: mouse aim on, hold pull and roll together for a full turn of bank, let go.
@@ -321,6 +371,8 @@ int main(int argc, char** argv) {
     if (want("track")) track();
     if (want("settle")) settle();
     if (want("settle1")) settleOne();
+    if (want("step5")) step5();
+    if (want("step5r")) step5r();
     if (want("aim")) aim();
     if (want("turn")) turn();
     if (want("climb")) climb();

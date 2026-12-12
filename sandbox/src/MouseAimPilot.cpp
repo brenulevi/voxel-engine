@@ -69,14 +69,40 @@ game::AirplaneControls MouseAimPilot::fly(const State& s, glm::vec3 aim, float d
     // Inverted it pushes with much less authority, so it tilts gently there.
     const float cb = std::cos(bank);
     const float tiltMax = cb >= 0.0f ? k.maxLiftTilt : 0.3f;
-    const float tiltGain = (cb >= 0.0f ? k.liftTilt : 0.75f * k.liftTilt) * yawErr;
+    // Upright it also accounts for the turn the current bank is already making (g tan(bank) / v):
+    // so it can lean hard for a quick correction and still roll level right as the nose arrives,
+    // instead of overshooting and rocking.
+    const float turnRate = cb > 0.2f && speed > 20.0f ? 9.81f * std::tan(std::clamp(bank, -1.2f, 1.2f)) / speed : 0.0f;
+    // The lean is sized for the speed: bank b turns the airplane at g tan(b) / v, so a gain of
+    // v / (g * time) closes a small error in about that time at any speed.
+    const float leanGain = k.leanTime > 0.0f ? std::max(speed, 20.0f) / (9.81f * k.leanTime) : k.liftTilt;
+    const float tiltGain = cb >= 0.0f ? leanGain * (yawErr - k.liftTiltDamping * turnRate) : 0.75f * std::min(leanGain, k.liftTilt) * yawErr;
     const float tilt = manual.roll ? 0.0f : std::clamp(tiltGain * cb, -tiltMax, tiltMax);
-    const float rollNear = wrap(level + tilt - bank);
+    float rollNear = wrap(level + tilt - bank);
+    if (k.nearLiftBias > 0.0f && !manual.roll) {
+        // Body-frame near rule: roll a little towards the aim's side (as if putting it overhead,
+        // but softened by a bias so a small offset gets a small roll), the other way round when the
+        // aim is clearly below (pushing), and drift back towards level. Rolling itself moves the
+        // aim towards the lift line, so this settles at once, without waiting for the heading.
+        const float c = k.nearLiftBias;
+        const float over = std::atan2(d.x, c + std::max(d.y, 0.0f));
+        const float under = std::atan2(-d.x, c + std::max(-d.y, 0.0f));
+        const float wUnder = smooth01(0.3f * c, c, -d.y);
+        rollNear = wrap(glm::mix(over, under, wUnder) + k.nearLevel * wrap(level - bank));
+    }
+
+    // The far rule banks no further from level than in proportion to how far off the aim is: a
+    // few degrees off gets a brisk lean and a pull, not a 90 deg roll; far off it is unlimited.
+    float rollFarCapped = rollFar;
+    if (k.bankPerOff > 0.0f) {
+        const float cap = k.bankPerOff * off;
+        rollFarCapped = wrap(level + std::clamp(wrap(bank + rollFar - level), -cap, cap) - bank);
+    }
 
     // Blend: far rule once the aim is clearly off the nose (wider while holding a bank).
     const float far = hold ? smooth01(k.holdRelease * 0.6f, k.holdRelease, off - std::abs(alpha))
                            : smooth01(k.nearStart, k.nearEnd, off);
-    const float rollErr = far > 0.999f ? rollFar : far < 0.001f ? rollNear : wrap(rollNear + far * wrap(rollFar - rollNear));
+    const float rollErr = far > 0.999f ? rollFarCapped : far < 0.001f ? rollNear : wrap(rollNear + far * wrap(rollFarCapped - rollNear));
 
     // Stick: bring the aim onto the nose in the plane of symmetry. Near the aim, inverted or holding
     // a bank, it puts the flight path there instead (the nose rides alpha high, so level stays level).
@@ -90,17 +116,26 @@ game::AirplaneControls MouseAimPilot::fly(const State& s, glm::vec3 aim, float d
     // Near the aim an integral learns the steady stick and rudder that hold the nose on it
     // (much more of it inverted). It bleeds away during big maneuvers.
     const bool near = far < 0.5f && !manual.roll && !manual.pitch;
+    // (Only right at the aim, or it winds up and overshoots; measured on the path when that is
+    // what it flies, so inverted, where the nose rides high, it still learns.)
+    // Holding a bank or inverted it needs far more steady stick, so it learns over a wider cone.
+    const float cone = hold || m_inverted ? 0.2f : k.trimCone;
+    const bool trimNear = near && std::abs(pitchErr) < cone && std::abs(yawErr) < cone;
     const float leak = near ? 1.0f : std::exp(-dt * 2.0f);
-    m_pitchTrim = std::clamp(m_pitchTrim * leak + (near ? k.trimRate * pitchErr * dt : 0.0f), -0.9f, 0.9f);
-    m_yawTrim = std::clamp(m_yawTrim * leak + (near ? 0.5f * k.trimRate * yawErr * dt : 0.0f), -0.3f, 0.3f);
+    m_pitchTrim = std::clamp(m_pitchTrim * leak + (trimNear ? k.trimRate * pitchErr * dt : 0.0f), -0.9f, 0.9f);
+    m_yawTrim = std::clamp(m_yawTrim * leak + (trimNear ? k.yawTrimRate * yawErr * dt : 0.0f), -0.3f, 0.3f);
 
-    c.pitch = std::clamp(pull + m_pitchTrim - k.pitchDamping * w.x, -1.0f, 1.0f);
+    // Damping acts on the rates beyond those of the turn the bank is making (a banked turn yaws
+    // and pitches the airplane steadily; plain rate damping would fight every turn).
+    const float turnPitchRate = turnRate * std::sin(bank), turnYawRate = -turnRate * cb;
+    c.pitch = std::clamp(pull + m_pitchTrim - k.pitchDamping * (w.x - turnPitchRate), -1.0f, 1.0f);
     c.pitch = std::min(c.pitch, (k.maxAlpha - alpha) * 8.0f);  // never pulls into a stall by itself
     c.pitch = std::max(c.pitch, (-k.maxAlpha - alpha) * 8.0f); // nor pushes into one
     c.roll = std::clamp(k.rollGain * rollErr - k.rollDamping * -w.z, -1.0f, 1.0f);
     // Rudder: coordinate (cancel sideslip); point the nose with it only for the last few degrees.
-    const float fine = 1.0f - smooth01(hold ? 0.1f : 0.03f, hold ? 0.3f : 0.12f, off);
-    c.yaw = std::clamp(k.slipGain * slip + fine * k.yawGain * yawErr + m_yawTrim + k.yawDamping * w.y, -1.0f, 1.0f);
+    const float fine = 1.0f - smooth01(hold ? 0.1f : k.fineStart, hold ? 0.3f : k.fineEnd, off);
+    // (Coordination gives way to the rudder there, or the two would just cancel.)
+    c.yaw = std::clamp((1.0f - k.fineSlipGiveway * fine) * k.slipGain * slip + fine * k.yawGain * yawErr + m_yawTrim + k.yawDamping * (w.y - turnYawRate), -1.0f, 1.0f);
 
     lastRollError = rollErr;
     lastPullGate = gate;

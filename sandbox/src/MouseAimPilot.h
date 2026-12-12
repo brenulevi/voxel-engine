@@ -25,10 +25,13 @@ public:
         glm::vec3 velocity{0.0f};                    // world space
     };
     struct Gains {
-        float pitchGain = 3.0f, pitchDamping = 0.9f;
-        float rollGain = 2.2f, rollDamping = 0.6f;
+        float pitchGain = 5.0f;
+        float pitchDamping = 0.9f;
+        float rollGain = 2.2f;
+        float rollDamping = 0.6f;
         float nearStart = 0.06f;       // rad: inside this the wings level (near-aim flying) ...
         float nearEnd = 0.5f;         // ... outside this the aim is rolled onto the lift line
+        float bankPerOff = 0.0f;       // far: bank from level at most this many rad per rad off the aim
         float pushMax = 0.6f;          // rad: pushes (negative G) only for aims this close to the nose
         float pushMaxRoll = 0.6f;      // rad: ... and only when that takes less roll than this
         float pushPenalty = 0.6f;      // rad of extra roll it accepts to pull instead of push
@@ -36,13 +39,22 @@ public:
         float rollGateEnd = 0.8f;      // roll error over which it only holds light stick
         float rollingPull = 0.15f;     // stick it may hold while still rolling
         float liftTilt = 2.0f;         // near the aim: bank (rad) per rad of sideways error ...
+        float liftTiltDamping = 0.0f;  // s: ... less while the nose already swings towards it
+        float leanTime = 1.6f;         // s: near, lean so a small sideways error closes in about this time
+        float nearLiftBias = 0.0f;     // near (body rule): softening of the roll towards the aim
+        float nearLevel = 0.8f;        // near (body rule): drift back to level
         float maxLiftTilt = 0.7f;      // ... up to this much
         float weightBias = 0.2f;       // far: lift aimed this much (of world up) above the aim
         float slipGain = 4.0f;         // rudder per rad of sideslip (coordination)
-        float yawGain = 1.5f;          // rudder for the last few degrees onto the aim
+        float yawGain = 1.5f;          // rudder for the last few degrees onto the aim ...
+        float fineStart = 0.03f;       // rad: ... fully inside this ...
+        float fineEnd = 0.12f;         // ... and none outside this
+        float fineSlipGiveway = 0.0f;  // how much coordination gives way to it there
         float yawDamping = 0.5f;
         float maxAlpha = 0.19f;        // rad: pulls no harder than this angle of attack (stall ~0.26)
-        float trimRate = 1.5f;         // 1/s
+        float trimRate = 4.0f;         // 1/s
+        float yawTrimRate = 0.75f;     // 1/s
+        float trimCone = 0.035f;         // rad: the trims learn only this close to the aim
         float holdRelease = 0.26f;     // rad: bank hold ends once the aim is this far from the path
     } gains;
     // Axes the player holds this step (keys override those outputs).
