@@ -2,6 +2,11 @@
 #include "world/WorldLayout.h"
 #include "voxel/core/Log.h"
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <random>
+#include <system_error>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -164,13 +169,118 @@ void NaturalTerrainStyle::fillColumn(const TerrainColumn& c, uint8_t* out, int d
 // --- Generation ------------------------------------------------------------------------
 
 void generateNaturalTerrain(TerrainMap& map, const TerrainNoiseParams& params, std::atomic<float>* progress) {
+    using Clock = std::chrono::steady_clock;
+    auto ms = [](Clock::time_point a) { return int(std::chrono::duration<float, std::milli>(Clock::now() - a).count()); };
     const Noise2D n(params.seed);
+    auto t = Clock::now();
     const WorldLayout world(params, map.minCorner(), map.maxCorner(), [&](glm::vec2 p) { return noiseHeight(params, n, p); });
+    const int layoutMs = ms(t);
+    t = Clock::now();
     map.generate([&](glm::vec2 p) { return world.height(p); }, progress);
+    const int heightMs = ms(t);
+    t = Clock::now();
     map.generateWater([&](glm::vec2 p) { return world.waterLevel(p); });
-    voxel::log::info("terrain: world layout with ", world.riverCount(), " rivers, ", world.lakeCount(), " lakes");
+    voxel::log::info("terrain: world layout with ", world.riverCount(), " rivers, ", world.lakeCount(), " lakes (layout ",
+                     layoutMs, " ms, heights ", heightMs, " ms, water ", ms(t), " ms)");
     map.setUserData(serialize(params));
     map.setStyle(std::make_shared<NaturalTerrainStyle>(params));
+}
+
+// --- Map cache ---------------------------------------------------------------------------
+
+namespace {
+// Bump when the generator changes in a way the check below could miss (it samples the map).
+constexpr uint32_t kCacheVersion = 1;
+
+std::string cacheFile(const std::string& dir, glm::vec2 size, float cell, const TerrainNoiseParams& params) {
+    std::vector<uint8_t> key = serialize(params);
+    const float extra[3] = {size.x, size.y, cell};
+    key.insert(key.end(), reinterpret_cast<const uint8_t*>(extra), reinterpret_cast<const uint8_t*>(extra) + sizeof(extra));
+    key.insert(key.end(), reinterpret_cast<const uint8_t*>(&kCacheVersion), reinterpret_cast<const uint8_t*>(&kCacheVersion) + 4);
+    uint64_t h = 1469598103934665603ull; // FNV-1a
+    for (uint8_t b : key) h = (h ^ b) * 1099511628211ull;
+    char name[64];
+    std::snprintf(name, sizeof(name), "natural_%.0fm_%016llx.terrain", size.x, (unsigned long long)h);
+    return (std::filesystem::path(dir) / name).string();
+}
+
+// Whether a cached map is what this generator makes now: thousands of height and water samples
+// against the generator (the world layout takes ~0.1 s to build; the full map takes seconds).
+bool matchesGenerator(const TerrainMap& map, const TerrainNoiseParams& params) {
+    const Noise2D n(params.seed);
+    const WorldLayout world(params, map.minCorner(), map.maxCorner(), [&](glm::vec2 p) { return noiseHeight(params, n, p); });
+    std::mt19937 rng(12345u);
+    const glm::ivec2 s = map.samples();
+    const glm::vec2 lo = map.minCorner();
+    int bad = 0;
+    for (int i = 0; i < 20000; ++i) { // heights at sample points (one height step of rounding allowed)
+        const glm::vec2 p = lo + glm::vec2(float(rng() % uint32_t(s.x)), float(rng() % uint32_t(s.y))) * map.cellSize();
+        if (std::abs(world.height(p) - map.baseHeight(p.x, p.y)) > 0.05f) ++bad;
+    }
+    const glm::ivec2 ws = map.waterSamples();
+    for (int i = 0; i < 5000; ++i) { // water where the generator puts some
+        const glm::vec2 p = lo + glm::vec2(float(rng() % uint32_t(ws.x)), float(rng() % uint32_t(ws.y))) * map.waterCellSize();
+        const float want = world.waterLevel(p);
+        if (want > TerrainMap::kNoWater * 0.5f && std::abs(want - map.waterLevel(p.x, p.y)) > 0.05f) ++bad;
+    }
+    // A handful of samples may round the other way (other compiler, other build); a changed
+    // generator changes thousands.
+    return bad <= 20;
+}
+
+// Keeps the newest few cached maps (each is ~100 MB for 20 km).
+void pruneCache(const std::filesystem::path& dir, size_t keep) {
+    std::error_code ec;
+    std::vector<std::filesystem::directory_entry> files;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec))
+        if (e.is_regular_file(ec) && e.path().extension() == ".terrain") files.push_back(e);
+    if (files.size() <= keep) return;
+    std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) {
+        std::error_code e1, e2;
+        return a.last_write_time(e1) > b.last_write_time(e2);
+    });
+    for (size_t i = keep; i < files.size(); ++i) std::filesystem::remove(files[i].path(), ec);
+}
+} // namespace
+
+std::optional<TerrainMap> loadOrGenerateNaturalTerrain(glm::vec2 size, float cell, const TerrainNoiseParams& params,
+                                                       const std::string& cacheDir, std::atomic<float>* progress,
+                                                       bool* fromCache) {
+    using Clock = std::chrono::steady_clock;
+    auto ms = [](Clock::time_point a) { return int(std::chrono::duration<float, std::milli>(Clock::now() - a).count()); };
+    if (fromCache) *fromCache = false;
+    const std::string file = cacheDir.empty() ? std::string() : cacheFile(cacheDir, size, cell, params);
+    std::error_code ec;
+    if (!file.empty() && std::filesystem::exists(file, ec)) {
+        const auto t = Clock::now();
+        auto map = TerrainMap::load(file, progress);
+        const glm::ivec2 samples = glm::clamp(glm::ivec2(glm::round(size / cell)) + 1, glm::ivec2(2), glm::ivec2(TerrainMap::kMaxSamples));
+        if (map && map->cellSize() == cell && map->samples() == samples && matchesGenerator(*map, params)) {
+            applyNaturalStyle(*map);
+            std::filesystem::last_write_time(file, std::filesystem::file_time_type::clock::now(), ec); // recently used
+            voxel::log::info("terrain: map from the cache in ", ms(t), " ms (", file, ")");
+            if (fromCache) *fromCache = true;
+            return map;
+        }
+        voxel::log::info("terrain: cached map ", file, " is out of date, generating it again");
+    }
+    TerrainMap map(size, cell);
+    generateNaturalTerrain(map, params, progress);
+    if (!file.empty()) {
+        // Written to a temporary name first, so an interrupted save never leaves a damaged cache.
+        const auto t = Clock::now();
+        std::filesystem::create_directories(cacheDir, ec);
+        const std::string tmp = file + ".tmp";
+        if (map.save(tmp)) {
+            std::filesystem::rename(tmp, file, ec);
+            if (ec) std::filesystem::remove(tmp, ec);
+            else pruneCache(cacheDir, 3);
+            voxel::log::info("terrain: cached the map in ", ms(t), " ms");
+        } else {
+            std::filesystem::remove(tmp, ec);
+        }
+    }
+    return map;
 }
 
 TerrainNoiseParams applyNaturalStyle(TerrainMap& map) {

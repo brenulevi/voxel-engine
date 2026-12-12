@@ -9,6 +9,7 @@
 #include <imgui.h>
 #include <algorithm>
 #include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -168,6 +169,14 @@ void SandboxApp::onInit() {
     else newMap();
 }
 
+namespace {
+// Where generated maps are cached: MAP_CACHE_DIR, else the build folder's cache/maps.
+std::string mapCacheDir() {
+    if (const char* v = std::getenv("MAP_CACHE_DIR"); v && *v) return v;
+    return std::string(SANDBOX_CACHE_DIR) + "/maps";
+}
+} // namespace
+
 void SandboxApp::newMap() {
     if (m_mapJob.valid()) return;
     m_mapProgress = 0.0f;
@@ -176,9 +185,14 @@ void SandboxApp::newMap() {
     const glm::vec2 size{float(m_mapSize)};
     const float cell = m_mapCell;
     const game::TerrainNoiseParams params = m_noiseParams;
-    m_mapJob = std::async(std::launch::async, [this, size, cell, params]() -> std::optional<voxel::TerrainMap> {
-        voxel::TerrainMap map(size, cell);
-        game::generateNaturalTerrain(map, params, &m_mapProgress);
+    // Generated once per settings, then loaded from the map cache (MAP_CACHE=0 turns it off).
+    const char* cacheEnv = std::getenv("MAP_CACHE");
+    const std::string cacheDir = cacheEnv && std::string(cacheEnv) == "0" ? std::string() : mapCacheDir();
+    m_mapFromCache = false;
+    m_mapJob = std::async(std::launch::async, [this, size, cell, params, cacheDir]() -> std::optional<voxel::TerrainMap> {
+        bool cached = false;
+        auto map = game::loadOrGenerateNaturalTerrain(size, cell, params, cacheDir, &m_mapProgress, &cached);
+        m_mapFromCache = cached;
         return map;
     });
 }
@@ -206,7 +220,8 @@ void SandboxApp::pollMapJob() {
     }
     m_map = std::make_shared<voxel::TerrainMap>(std::move(*result));
     m_noiseParams = game::applyNaturalStyle(*m_map);
-    m_mapStatus = m_mapJobName + ": done in " + std::to_string(ms) + " ms";
+    m_mapStatus = m_mapJobName + ": done in " + std::to_string(ms) + " ms" + (m_mapFromCache ? " (from the cache)" : "");
+    voxel::log::info("Map ready ", ms, " ms after the start of its job", m_mapFromCache ? " (from the cache)" : "");
     // An airfield near the start area: the flattest axis-aligned strip around, leveled and painted.
     m_runway = game::findRunwaySite(*m_map, {0.0f, 0.0f}, 900.0f, 24.0f, 70.0f);
     game::buildRunway(*m_map, *m_runway);
@@ -1348,6 +1363,11 @@ void SandboxApp::onUpdate(double dt) {
     }
 
     pollMapJob();
+    // Until the first map is ready there is nothing to play, and drawing frames as fast as the
+    // screen allows takes power the map generation needs (laptops share it between the CPU and the
+    // GPU: about twice as long at full frame rate). About 15 frames a second is enough to watch the bar.
+    if (m_mapJob.valid() && !m_map && !std::getenv("MAP_LOAD_FULL_FPS"))
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
     if (m_planeSpawn && m_map && m_terrain) {
         const glm::vec4 p = *m_planeSpawn;
         m_planeSpawn.reset();

@@ -167,6 +167,7 @@ private:
     // Generating or loading a big map takes seconds, so it runs in the background.
     std::future<std::optional<voxel::TerrainMap>> m_mapJob;
     std::atomic<float> m_mapProgress{0.0f};
+    std::atomic<bool> m_mapFromCache{false}; // the last new map came from the map cache
     std::string m_mapJobName;
     std::chrono::steady_clock::time_point m_mapJobStart;
     char m_mapPath[256] = {};

@@ -20,6 +20,8 @@ target_link_libraries(sandbox PRIVATE game)
 # Assets are read straight from the source tree during development,
 # so shader edits are picked up by hot reload without a rebuild.
 target_compile_definitions(sandbox PRIVATE SANDBOX_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets")
+# Generated maps are cached in the build folder (one file per map settings; see loadOrGenerateNaturalTerrain).
+target_compile_definitions(sandbox PRIVATE SANDBOX_CACHE_DIR="${CMAKE_BINARY_DIR}/cache")
 
 if(MSVC)
     target_compile_options(game PRIVATE /W4 /utf-8)

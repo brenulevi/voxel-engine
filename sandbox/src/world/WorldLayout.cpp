@@ -246,24 +246,34 @@ WorldLayout::WorldLayout(const TerrainNoiseParams& params, glm::vec2 mapMin, glm
 }
 
 float WorldLayout::edgeDistance(glm::vec2 p) const {
+    return plainEdgeDistance(p) + m_noise->coast.fbm(p / 2600.0f, 4) * 2.5f * m_p.coastNoise;
+}
+
+float WorldLayout::plainEdgeDistance(glm::vec2 p) const {
     const glm::vec2 d = glm::min(p - m_min, m_max - p);
-    return std::min(d.x, d.y) + m_noise->coast.fbm(p / 2600.0f, 4) * 2.5f * m_p.coastNoise;
+    return std::min(d.x, d.y);
 }
 
 float WorldLayout::shape(glm::vec2 p) const {
     float h = m_land(p);
     for (const Lake& l : m_basins) {
-        const glm::vec2 d = p - l.center;
+        const float dist = glm::length(p - l.center);
+        // fbm stays within -1..1, so a basin never reaches past 1.6 * 1.875 radii: skip its noise there.
+        if (dist >= l.radius * 1.6f * (1.0f + 0.35f * 2.5f)) continue;
         const float r = l.radius * (1.0f + 0.35f * m_noise->basin.fbm(p / 260.0f, 3) * 2.5f);
-        const float x = glm::length(d) / r;
+        const float x = dist / r;
         if (x < 1.6f) h -= m_p.lakeDepth * (1.0f - smoothstep(0.0f, 1.6f, x));
     }
-    if (m_oceanWidth > 0.0f) {
+    // Far enough inland that even the most wandering coastline leaves the land as it is (the same
+    // fbm bound as above): skip the coast noise.
+    if (m_oceanWidth > 0.0f && plainEdgeDistance(p) - 2.5f * m_p.coastNoise < m_oceanWidth + 700.0f) {
         const float e = edgeDistance(p);
-        const float out = m_oceanWidth - e; // > 0: out at sea
-        const float floorH = m_p.seaLevel - 3.0f - m_p.seaDepth * smoothstep(0.0f, 1400.0f, out) * (0.8f + 0.2f * m_noise->floor.fbm(p / 700.0f, 3) * 2.5f);
         const float t = smoothstep(m_oceanWidth - 500.0f, m_oceanWidth + 700.0f, e);
-        h = glm::mix(floorH, h, t);
+        if (t < 1.0f) {
+            const float out = m_oceanWidth - e; // > 0: out at sea
+            const float floorH = m_p.seaLevel - 3.0f - m_p.seaDepth * smoothstep(0.0f, 1400.0f, out) * (0.8f + 0.2f * m_noise->floor.fbm(p / 700.0f, 3) * 2.5f);
+            h = glm::mix(floorH, h, t);
+        }
     }
     return h;
 }
@@ -312,7 +322,9 @@ float WorldLayout::height(glm::vec2 p) const {
 
 float WorldLayout::waterLevel(glm::vec2 p) const {
     float level = TerrainMap::kNoWater;
-    if (m_oceanWidth > 0.0f && edgeDistance(p) < m_oceanWidth + 1200.0f) level = m_p.seaLevel;
+    if (m_oceanWidth > 0.0f && plainEdgeDistance(p) - 2.5f * m_p.coastNoise < m_oceanWidth + 1200.0f &&
+        edgeDistance(p) < m_oceanWidth + 1200.0f)
+        level = m_p.seaLevel;
     const float lake = m_lakeLevel[size_t(cellIndex(p))];
     level = std::max(level, lake);
     forSegments(p, [&](float d, float l, float hw) {

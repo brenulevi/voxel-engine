@@ -88,6 +88,14 @@ int main(int argc, char** argv) {
         if (std::abs(back->waterLevel(x, z) - map.waterLevel(x, z)) > 1e-3f) ++bad;
     }
     std::printf("save + load %.0f ms, mismatches: %d\n", std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), bad);
-    std::remove(file.c_str());
+    { // Fingerprint of the whole map (the saved file), to check that generator changes keep the same world.
+        std::ifstream in(file, std::ios::binary);
+        uint64_t h = 1469598103934665603ull;
+        char buf[1 << 16];
+        while (in.read(buf, sizeof(buf)) || in.gcount() > 0)
+            for (std::streamsize i = 0; i < in.gcount(); ++i) h = (h ^ uint8_t(buf[i])) * 1099511628211ull;
+        std::printf("map fingerprint: %016llx\n", (unsigned long long)h);
+    }
+    if (!std::getenv("MAPPREVIEW_KEEP")) std::remove(file.c_str());
     return bad == 0 ? 0 : 1;
 }

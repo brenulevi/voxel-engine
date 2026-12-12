@@ -36,7 +36,8 @@ private:
     struct Point { glm::vec2 p; float level, width; bool lake; };
     struct Segment { Point a, b; };
     float shape(glm::vec2 p) const;      // land with the sea and lake basins, before rivers
-    float edgeDistance(glm::vec2 p) const;
+    float edgeDistance(glm::vec2 p) const;      // to the map's edge, with the coast noise
+    float plainEdgeDistance(glm::vec2 p) const; // to the map's edge
     // Nearest river segments around p, within its channel + bank reach.
     template <class F> void forSegments(glm::vec2 p, F&& f) const;
     int cellIndex(glm::vec2 p) const;    // coarse cell holding p, clamped

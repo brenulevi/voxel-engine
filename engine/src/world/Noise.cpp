@@ -20,19 +20,11 @@ Noise2D::Noise2D(uint32_t seed) {
 
 namespace {
 float fade(float t) { return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f); }
-float grad(uint8_t h, float x, float y) {
-    // 8 gradient directions.
-    switch (h & 7) {
-        case 0: return x + y;
-        case 1: return x - y;
-        case 2: return -x + y;
-        case 3: return -x - y;
-        case 4: return x;
-        case 5: return -x;
-        case 6: return y;
-        default: return -y;
-    }
-}
+// 8 gradient directions: (1,1) (1,-1) (-1,1) (-1,-1) (1,0) (-1,0) (0,1) (0,-1). A table instead of a
+// switch (no branches); the products are exact, so the result is the same as x + y, x - y, ... .
+constexpr float kGradX[8] = {1, 1, -1, -1, 1, -1, 0, 0};
+constexpr float kGradY[8] = {1, -1, 1, -1, 0, 0, 1, -1};
+inline float grad(uint8_t h, float x, float y) { return kGradX[h & 7] * x + kGradY[h & 7] * y; }
 } // namespace
 
 float Noise2D::perlin(glm::vec2 p) const {
@@ -40,12 +32,13 @@ float Noise2D::perlin(glm::vec2 p) const {
     const int xi = int(fx) & 255, yi = int(fy) & 255;
     const float x = p.x - fx, y = p.y - fy;
     const float u = fade(x), v = fade(y);
-    const uint8_t aa = m_perm[size_t(m_perm[size_t(xi)] + yi)];
-    const uint8_t ab = m_perm[size_t(m_perm[size_t(xi)] + yi + 1)];
-    const uint8_t ba = m_perm[size_t(m_perm[size_t(xi + 1)] + yi)];
-    const uint8_t bb = m_perm[size_t(m_perm[size_t(xi + 1)] + yi + 1)];
-    const float x1 = grad(aa, x, y) + (grad(ba, x - 1.0f, y) - grad(aa, x, y)) * u;
-    const float x2 = grad(ab, x, y - 1.0f) + (grad(bb, x - 1.0f, y - 1.0f) - grad(ab, x, y - 1.0f)) * u;
+    const int a = m_perm[size_t(xi)] + yi, b = m_perm[size_t(xi + 1)] + yi;
+    const float gaa = grad(m_perm[size_t(a)], x, y);
+    const float gab = grad(m_perm[size_t(a + 1)], x, y - 1.0f);
+    const float gba = grad(m_perm[size_t(b)], x - 1.0f, y);
+    const float gbb = grad(m_perm[size_t(b + 1)], x - 1.0f, y - 1.0f);
+    const float x1 = gaa + (gba - gaa) * u;
+    const float x2 = gab + (gbb - gab) * u;
     return (x1 + (x2 - x1) * v) * 0.7071f;
 }
 

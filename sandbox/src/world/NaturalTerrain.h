@@ -5,6 +5,7 @@
 #include <atomic>
 #include <memory>
 #include <optional>
+#include <string>
 
 namespace game {
 
@@ -81,6 +82,14 @@ private:
 // Fills the map with noise heights (all cores; run it on a worker thread for big maps), stores
 // the settings in the map's user data and gives it the natural style.
 void generateNaturalTerrain(voxel::TerrainMap& map, const TerrainNoiseParams& params, std::atomic<float>* progress = nullptr);
+// generateNaturalTerrain on a new map of this size, through a cache: the first time, the map is
+// saved in cacheDir (as a .terrain file named after the settings); after that it's loaded from
+// there in a fraction of the time, once a quick check against the generator shows it's still what
+// the generator makes. Empty cacheDir: no cache. fromCache says which happened.
+std::optional<voxel::TerrainMap> loadOrGenerateNaturalTerrain(glm::vec2 size, float cell, const TerrainNoiseParams& params,
+                                                              const std::string& cacheDir,
+                                                              std::atomic<float>* progress = nullptr,
+                                                              bool* fromCache = nullptr);
 // After loading a .terrain file: reads the settings back from its user data (defaults if it has
 // none) and gives the map the natural style. Returns the settings.
 TerrainNoiseParams applyNaturalStyle(voxel::TerrainMap& map);
