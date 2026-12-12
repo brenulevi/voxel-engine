@@ -44,6 +44,10 @@ target_compile_definitions(voxel_engine PUBLIC
 
 if(MSVC)
     target_compile_options(voxel_engine PRIVATE /W4 /permissive- /utf-8)
+    # MSVC flags standard C functions (getenv, sscanf, fopen) as "unsafe" (C4996) and points to
+    # its own *_s versions, which other compilers don't have. Keep the portable calls. PUBLIC so
+    # the game, sandbox and tools that link the engine get it too.
+    target_compile_definitions(voxel_engine PUBLIC _CRT_SECURE_NO_WARNINGS)
 else()
     target_compile_options(voxel_engine PRIVATE -Wall -Wextra -Wpedantic)
 endif()
