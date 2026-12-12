@@ -35,9 +35,12 @@ public:
         float pushMax = 0.6f;          // rad: pushes (negative G) only for aims this close to the nose
         float pushMaxRoll = 0.6f;      // rad: ... and only when that takes less roll than this
         float pushPenalty = 0.6f;      // rad of extra roll it accepts to pull instead of push
-        float rollGateStart = 0.25f;   // roll error (rad) under which it pulls fully
-        float rollGateEnd = 0.8f;      // roll error over which it only holds light stick
-        float rollingPull = 0.15f;     // stick it may hold while still rolling
+        float rollGateStart = 0.05f;   // roll error (rad) under which it pulls fully
+        float rollGateEnd = 0.25f;      // roll error over which it only holds light stick
+        bool adaptiveWeight = true;   // far: tilt the lift above the aim by 1 / G (level turn), at least weightBias
+        float maxWeightBias = 0.3f;    // far: at most this much (the 1 / G above is measured, so it lags)
+        float pathHold = 6.0f;         // while rolling: stick per rad of flight path below its target (/ cos bank)
+        float rollingPull = 0.05f;     // stick it may hold while still rolling
         float liftTilt = 2.0f;         // near the aim: bank (rad) per rad of sideways error ...
         float liftTiltDamping = 0.0f;  // s: ... less while the nose already swings towards it
         float leanTime = 1.6f;         // s: near, lean so a small sideways error closes in about this time
@@ -68,6 +71,8 @@ public:
     void reset() {
         m_pitchTrim = m_yawTrim = 0.0f;
         m_hold = m_pushing = m_inverted = false;
+        m_hasPrevVelocity = false;
+        m_load = 1.0f;
     }
     bool holdingBank() const { return m_hold; }
 
@@ -79,6 +84,9 @@ private:
     float m_pitchTrim = 0.0f, m_yawTrim = 0.0f;
     bool m_hold = false;       // bank hold after a manual roll
     float m_holdBank = 0.0f;
+    glm::vec3 m_prevVelocity{0.0f};
+    bool m_hasPrevVelocity = false;
+    float m_load = 1.0f;
     bool m_pushing = false;    // far from the aim: aim under the floor (push) instead of overhead
     bool m_inverted = false;   // near the aim: level upside down (the player rolled it there)
 };

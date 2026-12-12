@@ -47,7 +47,17 @@ game::AirplaneControls MouseAimPilot::fly(const State& s, glm::vec3 aim, float d
     // The lift line also carries the airplane's weight, so it aims the lift a little above the aim
     // (by the world's up, seen from the cockpit): a hard turn then banks a touch less than 90 deg
     // and holds its height instead of letting the nose sag.
-    const glm::vec3 dl = d + upLocal * (k.weightBias * smooth01(0.2f, 0.8f, off)); // (none close to the aim, where it would swing the line)
+    // How much it tilts depends on the G it pulls: level needs cos(bank) = 1 / G, so a gentle
+    // turn (low speed, low G) banks less steeply. The G comes from the measured acceleration.
+    if (dt > 0.0f && m_hasPrevVelocity) {
+        const glm::vec3 accel = (s.velocity - m_prevVelocity) / dt + glm::vec3(0.0f, 9.81f, 0.0f);
+        const float g = glm::dot(accel, s.rotation * glm::vec3(0, 1, 0)) / 9.81f;
+        m_load += (g - m_load) * std::min(1.0f, dt * 4.0f);
+    }
+    m_prevVelocity = s.velocity;
+    m_hasPrevVelocity = true;
+    const float bias = k.adaptiveWeight ? std::clamp(1.0f / std::max(m_load, 1.0f), k.weightBias, k.maxWeightBias) : k.weightBias;
+    const glm::vec3 dl = d + upLocal * (bias * smooth01(0.2f, 0.8f, off)); // (none close to the aim, where it would swing the line)
     const float rollOver = std::atan2(dl.x, dl.y);   // roll that puts the aim overhead
     const float rollUnder = std::atan2(-d.x, -d.y);  // roll that puts it under the floor
     {
@@ -111,7 +121,16 @@ game::AirplaneControls MouseAimPilot::fly(const State& s, glm::vec3 aim, float d
     float pull = k.pitchGain * pitchErr;
     // Roll first, pull second: while the aim is still well off the lift line only light stick.
     const float gate = hold ? 1.0f : 1.0f - smooth01(k.rollGateStart, k.rollGateEnd, std::abs(rollErr) * far);
-    pull = glm::mix(std::clamp(pull, -k.rollingPull, k.rollingPull), pull, gate);
+    // While it rolls, the stick only holds the flight path (level, or the aim's climb or dive
+    // when that is gentle) against the lift it loses to the bank, instead of pulling the nose up
+    // half way through the roll. Past a steep bank pulling would only turn, so then just light stick.
+    float rollingStick = std::clamp(pull, -k.rollingPull, k.rollingPull);
+    if (!m_pushing && cb > 0.2f && speed > 20.0f && k.pathHold > 0.0f) {
+        const float gamma = std::asin(std::clamp(s.velocity.y / speed, -1.0f, 1.0f));
+        const float gammaAim = std::clamp(std::asin(std::clamp(glm::normalize(aim).y, -1.0f, 1.0f)), -0.3f, 0.3f);
+        rollingStick = std::clamp(k.pathHold * (gammaAim - gamma) / cb, -k.rollingPull, 0.6f);
+    }
+    pull = glm::mix(rollingStick, pull, gate);
 
     // Near the aim an integral learns the steady stick and rudder that hold the nose on it
     // (much more of it inverted). It bleeds away during big maneuvers.
@@ -127,15 +146,16 @@ game::AirplaneControls MouseAimPilot::fly(const State& s, glm::vec3 aim, float d
 
     // Damping acts on the rates beyond those of the turn the bank is making (a banked turn yaws
     // and pitches the airplane steadily; plain rate damping would fight every turn).
-    const float turnPitchRate = turnRate * std::sin(bank), turnYawRate = -turnRate * cb;
-    c.pitch = std::clamp(pull + m_pitchTrim - k.pitchDamping * (w.x - turnPitchRate), -1.0f, 1.0f);
+    const float pitchRateBeyond = w.x - turnRate * std::sin(bank);
+    const float yawRateBeyond = w.y + turnRate * cb;
+    c.pitch = std::clamp(pull + m_pitchTrim - k.pitchDamping * pitchRateBeyond, -1.0f, 1.0f);
     c.pitch = std::min(c.pitch, (k.maxAlpha - alpha) * 8.0f);  // never pulls into a stall by itself
     c.pitch = std::max(c.pitch, (-k.maxAlpha - alpha) * 8.0f); // nor pushes into one
     c.roll = std::clamp(k.rollGain * rollErr - k.rollDamping * -w.z, -1.0f, 1.0f);
     // Rudder: coordinate (cancel sideslip); point the nose with it only for the last few degrees.
     const float fine = 1.0f - smooth01(hold ? 0.1f : k.fineStart, hold ? 0.3f : k.fineEnd, off);
     // (Coordination gives way to the rudder there, or the two would just cancel.)
-    c.yaw = std::clamp((1.0f - k.fineSlipGiveway * fine) * k.slipGain * slip + fine * k.yawGain * yawErr + m_yawTrim + k.yawDamping * (w.y - turnYawRate), -1.0f, 1.0f);
+    c.yaw = std::clamp((1.0f - k.fineSlipGiveway * fine) * k.slipGain * slip + fine * k.yawGain * yawErr + m_yawTrim + k.yawDamping * yawRateBeyond, -1.0f, 1.0f);
 
     lastRollError = rollErr;
     lastPullGate = gate;

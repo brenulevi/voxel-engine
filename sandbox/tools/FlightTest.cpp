@@ -1,6 +1,6 @@
 // Headless flight-model checks: no window, just the Scene, Jolt and the airplane.
 //   flighttest            all scenarios
-//   flighttest <name>     one of: trim, takeoff, stall, roll, rolls, inverted, barrel, invaim, track, settle, damage, aim, turn, climb
+//   flighttest <name>     one of: trim, takeoff, stall, roll, rolls, inverted, barrel, invaim, track, settle, rollclimb, damage, aim, turn, climb
 #include "MouseAimPilot.h"
 #include "vehicles/Airplane.h"
 #include <optional>
@@ -10,6 +10,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <functional>
+#include <vector>
 #include <glm/gtc/quaternion.hpp>
 
 using namespace voxel;
@@ -187,15 +188,16 @@ void invertedAim() {
 
 // Following a moving aim: it sweeps right on the horizon at 8.6 deg/s (a gentle steady turn, as when
 // the player drags the mouse slowly). The bank should settle, not hunt.
-void track() {
-    std::puts("== track: aim sweeps right at 0.15 rad/s on the horizon for 25 s ==");
-    Sim s({0, 600, 0}, 55.0f, 0.8f);
+void track(float climbDeg = 0.0f) {
+    std::printf("== track: aim sweeps right at 0.15 rad/s, %.0f deg above the horizon, for 25 s ==\n", climbDeg);
+    Sim s({0, 600, 0}, 55.0f, climbDeg > 0.0f ? 1.0f : 0.8f);
+    const float el = glm::radians(climbDeg);
     float yaw = 0.0f, sum = 0.0f, sum2 = 0.0f, maxErr = 0.0f;
     int n = 0;
-    s.aim = glm::vec3(0, 0, -1);
+    s.aim = glm::vec3(0, std::sin(el), -std::cos(el));
     s.run(25.0f, [&](Sim& x) {
         yaw += 0.15f / 60.0f;
-        x.aim = glm::vec3(std::sin(yaw), 0.0f, -std::cos(yaw));
+        x.aim = glm::vec3(std::sin(yaw) * std::cos(el), std::sin(el), -std::cos(yaw) * std::cos(el));
         if (x.t > 8.0f) {
             const float b = x.airplane->telemetry().bank;
             sum += b; sum2 += b * b; ++n;
@@ -296,6 +298,49 @@ void settle() {
                 bad, timeSum[0] / timeCount[0], timeSum[1] / timeCount[1], worst);
 }
 
+// Rolling into a turn should not climb: aims 45..135 deg to the side on the horizon, from level
+// flight. While it rolls (until the bank is within 15 deg of the most it uses) the nose should not
+// rise, and the altitude should hold.
+void rollClimb() {
+    std::puts("== roll climb: aim to the side on the horizon; nose rise and climb while rolling in ==");
+    float worstRise = 0.0f, worstClimb = 0.0f;
+    for (float speed : {50.0f, 80.0f})
+    for (float side : {45.0f, 90.0f, 135.0f, -90.0f}) {
+        Sim s({0, 1500, 0}, speed, 0.8f);
+        const float y = glm::radians(side);
+        s.aim = glm::vec3(std::sin(y), 0.0f, -std::cos(y));
+        float maxPitch = 0.0f, maxAlt = s.plane->position.y, maxStick = 0.0f, maxBank = 0.0f;
+        const float alt0 = s.plane->position.y;
+        // first find the bank it settles into
+        std::vector<float> banks, pitches, alts, sticks;
+        const bool dbg = std::getenv("RC_DBG") && speed == 80.0f && side == 90.0f;
+        for (int i = 0; i < 4 * 60; ++i) {
+            s.run(1.0f / 60.0f, nullptr, 1e9f);
+            const auto& tm = s.airplane->telemetry();
+            if (dbg && i % 6 == 5) {
+                const auto& c = s.airplane->controls;
+                std::printf("  t=%.1f bank=%5.1f pitch=%5.1f aoa=%5.1f alt=%6.1f stick p=%5.2f r=%5.2f y=%5.2f rollErr=%5.1f gate=%4.2f pErr=%5.1f trim=%5.2f slip=%5.1f\n", s.t,
+                    glm::degrees(tm.bank), glm::degrees(tm.pitch), glm::degrees(tm.angleOfAttack), tm.altitude, c.pitch, c.roll, c.yaw,
+                    glm::degrees(s.pilot.lastRollError), s.pilot.lastPullGate, glm::degrees(s.pilot.lastPitchError), s.pilot.lastPitchTrim,
+                    glm::degrees(tm.sideslip));
+            }
+            banks.push_back(std::abs(tm.bank)); pitches.push_back(tm.pitch); alts.push_back(tm.altitude);
+            sticks.push_back(s.airplane->controls.pitch);
+            maxBank = std::max(maxBank, std::abs(tm.bank));
+        }
+        for (size_t i = 0; i < banks.size() && banks[i] < maxBank - glm::radians(15.0f); ++i) {
+            maxPitch = std::max(maxPitch, pitches[i]);
+            maxAlt = std::max(maxAlt, alts[i]);
+            maxStick = std::max(maxStick, sticks[i]);
+        }
+        std::printf("%2.0f m/s aim %4.0f deg: rolling in, nose rose %4.1f deg, climbed %4.1f m, stick up to %4.2f (bank peaks at %3.0f)\n",
+                    speed, side, glm::degrees(maxPitch), maxAlt - alt0, maxStick, glm::degrees(maxBank));
+        worstRise = std::max(worstRise, glm::degrees(maxPitch));
+        worstClimb = std::max(worstClimb, maxAlt - alt0);
+    }
+    std::printf("rollclimb: worst nose rise %.1f deg, worst climb %.1f m while rolling in\n", worstRise, worstClimb);
+}
+
 // Barrel roll: mouse aim on, hold pull and roll together for a full turn of bank, let go.
 void barrel() {
     std::puts("== barrel roll: mouse aim on, half pull + full right roll until 360 deg of roll, let go ==");
@@ -368,8 +413,9 @@ int main(int argc, char** argv) {
     if (want("inverted")) inverted();
     if (want("barrel")) barrel();
     if (want("invaim")) invertedAim();
-    if (want("track")) track();
+    if (want("track")) { track(); track(8.0f); }
     if (want("settle")) settle();
+    if (want("rollclimb")) rollClimb();
     if (want("settle1")) settleOne();
     if (want("step5")) step5();
     if (want("step5r")) step5r();
