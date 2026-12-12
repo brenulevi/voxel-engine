@@ -359,11 +359,18 @@ void SandboxApp::setFlyCamera(bool fly) {
     }
 }
 
+// Keys go to the game unless the panels are using them: with the cursor captured (playing) only a
+// text field being typed in keeps them; with the cursor free, whatever ImGui wants.
+bool SandboxApp::gameHasKeyboard() {
+    if (window().cursorCaptured()) return !ImGui::GetIO().WantTextInput;
+    return !voxel::ImGuiLayer::wantsKeyboard();
+}
+
 void SandboxApp::updateAirplaneControls(float dt) {
     if (!m_airplane || !m_plane) return;
     auto& c = m_airplane->controls;
     auto& in = input();
-    const bool keys = !m_flyCamera && !voxel::ImGuiLayer::wantsKeyboard();
+    const bool keys = !m_flyCamera && gameHasKeyboard();
     auto key = [&](int a, int b = -1) { return keys && (in.keyDown(a) || (b >= 0 && in.keyDown(b))) ? 1.0f : 0.0f; };
     m_keyStick.pitch = key(GLFW_KEY_S, GLFW_KEY_DOWN) - key(GLFW_KEY_W, GLFW_KEY_UP);
     m_keyStick.roll = key(GLFW_KEY_D, GLFW_KEY_RIGHT) - key(GLFW_KEY_A, GLFW_KEY_LEFT);
@@ -1264,15 +1271,15 @@ void SandboxApp::onUpdate(double dt) {
     const bool flying = m_plane && !m_flyCamera; // the airplane has the controls
 
     // Mouse look is always on; Tab frees the cursor for the panels (then hold RMB to look).
-    if (!voxel::ImGuiLayer::wantsKeyboard() && in.keyPressed(GLFW_KEY_TAB)) m_freeCursor = !m_freeCursor;
-    if (!voxel::ImGuiLayer::wantsKeyboard() && in.keyPressed(GLFW_KEY_V)) setFlyCamera(!m_flyCamera || !m_plane);
+    if (gameHasKeyboard() && in.keyPressed(GLFW_KEY_TAB)) m_freeCursor = !m_freeCursor;
+    if (gameHasKeyboard() && in.keyPressed(GLFW_KEY_V)) setFlyCamera(!m_flyCamera || !m_plane);
     m_cameraController.holdToLook = m_freeCursor;
     const bool uiHasMouse = voxel::ImGuiLayer::wantsMouse() && !window().cursorCaptured();
     bool looking = false;
     if (flying) {
         looking = !uiHasMouse && (!m_freeCursor || in.mouseDown(GLFW_MOUSE_BUTTON_RIGHT));
         const glm::vec2 md = looking ? in.mouseDelta() : glm::vec2(0.0f);
-        const bool keysFree = !voxel::ImGuiLayer::wantsKeyboard();
+        const bool keysFree = gameHasKeyboard();
         if (keysFree && in.keyPressed(GLFW_KEY_M)) m_mouseAim = !m_mouseAim;
         m_freeLook = keysFree && in.keyDown(GLFW_KEY_C);
         if (m_mouseAim && !m_freeLook) {
@@ -1310,7 +1317,7 @@ void SandboxApp::onUpdate(double dt) {
             m_hoverMaterial = voxel::materialInfo(hit->object->materialAt(hit->hit.voxel)).name;
     }
 
-    if (!voxel::ImGuiLayer::wantsKeyboard()) {
+    if (gameHasKeyboard()) {
         if (in.keyPressed(GLFW_KEY_ESCAPE)) quit();
         if (in.keyPressed(GLFW_KEY_F1)) m_showDebug = !m_showDebug;
         if (in.keyPressed(GLFW_KEY_F5)) reloadShaders();
@@ -1447,6 +1454,10 @@ void SandboxApp::onFrameEnd() {
 }
 
 void SandboxApp::onImGui() {
+    // While playing (cursor captured) the game owns the keyboard: drop the panels' keyboard focus.
+    // ImGui focuses the Debug window at startup, and with keyboard navigation on it then swallowed
+    // every key (no roll, rudder, throttle or flaps) and would navigate the panel with arrows/Space.
+    if (window().cursorCaptured() && !ImGui::GetIO().WantTextInput) ImGui::SetWindowFocus(nullptr);
     // Crosshair while mouse-looking. ImGui draw calls must happen inside the ImGui frame (onImGui), not onRender.
     if (window().cursorCaptured() && !(m_plane && !m_flyCamera && m_mouseAim)) {
         auto* dl = ImGui::GetBackgroundDrawList();

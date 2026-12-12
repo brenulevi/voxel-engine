@@ -70,6 +70,7 @@ private:
     void spawnOnRunway();
     void spawnInAir();
     void updateAirplaneControls(float dt);
+    bool gameHasKeyboard();
     void updateChaseCamera(float alpha);
     void setFlyCamera(bool fly);
     void airplaneHud();

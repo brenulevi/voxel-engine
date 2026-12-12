@@ -1,6 +1,6 @@
 // Headless flight-model checks: no window, just the Scene, Jolt and the airplane.
 //   flighttest            all scenarios
-//   flighttest <name>     one of: trim, takeoff, stall, roll, damage, aim, turn, climb
+//   flighttest <name>     one of: trim, takeoff, stall, roll, rolls, damage, aim, turn, climb
 #include "MouseAimPilot.h"
 #include "vehicles/Airplane.h"
 #include <optional>
@@ -22,6 +22,7 @@ struct Sim {
     std::unique_ptr<Airplane> airplane;
     std::optional<glm::vec3> aim; // when set, the game's mouse-aim pilot flies towards it
     MouseAimPilot pilot;
+    float keyRoll = 0.0f;         // held roll key on top of mouse aim (overrides the pilot's roll)
     float t = 0.0f;
     double stepMs = 0.0;
     int steps = 0;
@@ -50,7 +51,7 @@ struct Sim {
                 st.velocity = ph.linearVelocity(plane->physicsBody);
                 const AirplaneControls c = this->pilot.fly(st, *aim, dt);
                 airplane->controls.pitch = c.pitch;
-                airplane->controls.roll = c.roll;
+                airplane->controls.roll = std::abs(keyRoll) > 0.01f ? keyRoll : c.roll;
                 airplane->controls.yaw = c.yaw;
             }
             airplane->fixedUpdate(scene, *plane, dt, [](float, float) { return 0.0f; });
@@ -118,6 +119,25 @@ void roll() {
     }, 2.0f);
 }
 
+// Full aileron rolls: hold the roll key for 8 s, first stick only, then with mouse aim filling
+// pitch and rudder (the key overrides its roll). Counts how far the airplane rolled.
+void rolls() {
+    for (int withAim = 0; withAim < 2; ++withAim) {
+        std::printf("== rolls: full right roll for 8 s, %s ==\n", withAim ? "mouse aim on (aim straight ahead)" : "stick only");
+        Sim s({0, 800, 0}, 60.0f, 0.9f);
+        if (withAim) s.aim = s.plane->rotation * glm::vec3(0, 0, -1);
+        float rolled = 0.0f;
+        s.run(8.0f, [&](Sim& x) {
+            if (withAim) x.keyRoll = 1.0f;
+            else x.airplane->controls.roll = 1.0f;
+            rolled += -(glm::inverse(x.plane->rotation) * x.scene.physics().angularVelocity(x.plane->physicsBody)).z / 60.0f;
+        }, 1.0f);
+        std::printf("rolled %.0f deg in 8 s (%.1f full rolls)\n", glm::degrees(rolled), glm::degrees(rolled) / 360.0f);
+        s.keyRoll = 0.0f;
+        s.run(6.0f, [](Sim& x) { x.airplane->controls.roll = 0.0f; }, 1.0f);
+    }
+}
+
 void aim() {
     std::puts("== mouse aim: 90 deg right and 15 deg up, then 30 deg down, then straight back ==");
     Sim s({0, 600, 0}, 50.0f, 0.8f);
@@ -169,6 +189,7 @@ int main(int argc, char** argv) {
     if (want("stall")) stall();
     if (want("roll")) roll();
     if (want("damage")) damage();
+    if (want("rolls")) rolls();
     if (want("aim")) aim();
     if (want("turn")) turn();
     if (want("climb")) climb();
