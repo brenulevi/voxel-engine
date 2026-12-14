@@ -1445,6 +1445,10 @@ void VoxelRenderer::render(std::span<const std::unique_ptr<VoxelObject>> objects
             if (!o->m_gpu) fresh.push_back({glm::length(o->position - camera.position) - glm::length(o->worldSize()) * 0.5f, o});
             else if (o->voxelsDirty() || o->paletteDirty()) upload(*o);
         }
+        // Far tiles waiting to replace shown ones: uploaded here, drawn once Terrain swaps them in.
+        if (m_terrain)
+            for (VoxelObject* o : m_terrain->lodStaged())
+                fresh.push_back({glm::length(o->position - camera.position) - glm::length(o->worldSize()) * 0.5f, o});
         std::sort(fresh.begin(), fresh.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         const auto start = std::chrono::steady_clock::now();
         for (size_t i = 0; i < fresh.size(); ++i) {

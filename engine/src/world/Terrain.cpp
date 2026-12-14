@@ -601,6 +601,11 @@ void Terrain::update(Scene& scene, glm::vec3 focus) {
     m_lodObjects.clear();
     for (auto& [k, t] : m_lod)
         if (t.object && t.object->solidCount() > 0) m_lodObjects.push_back(t.object.get());
+    m_lodStaged.clear();
+    for (auto* tiles : {&m_lodReady, &m_lodReplace})
+        for (auto& [k, t] : *tiles)
+            if (t.object && t.object->solidCount() > 0 && !t.object->onGpu()) m_lodStaged.push_back(t.object.get());
+    m_stats.lodStaged = int(m_lodStaged.size());
     m_stats.updateMs = std::chrono::duration<float, std::milli>(Clock::now() - tUpdate).count();
 }
 std::vector<TerrainGenerator::Damage> Terrain::damageFor(uint64_t k) const {
@@ -711,6 +716,16 @@ void Terrain::updateLod(glm::vec3 focus) {
         return x.min.x < y.max.x && y.min.x < x.max.x && x.min.y < y.max.y && y.min.y < x.max.y;
     };
     auto isReady = [&](uint64_t k) { return m_lod.count(k) || m_lodReady.count(k); };
+    // Can go on screen this frame: shown, or generated and uploaded (empty tiles are never uploaded),
+    // or waited long enough for the upload.
+    auto drawable = [](const LodTile& t) {
+        return !t.object || t.object->solidCount() == 0 || t.object->onGpu() || t.waitedFrames >= kMaxUploadWaitFrames;
+    };
+    auto isShowable = [&](uint64_t k) {
+        if (m_lod.count(k)) return true;
+        const auto it = m_lodReady.find(k);
+        return it != m_lodReady.end() && drawable(it->second);
+    };
     m_stats.lodSelectMs = std::chrono::duration<float, std::milli>(Clock::now() - tSel).count();
     const auto tLaunch0 = Clock::now();
 
@@ -755,12 +770,10 @@ void Terrain::updateLod(glm::vec3 focus) {
         it = m_lodPending.erase(it);
         if (!wanted.count(k)) { discardLater(std::move(object)); continue; }
         LodTile tile{lodCoord(k), lodLevel(k), std::move(object)};
-        if (auto shown = m_lod.find(k); shown != m_lod.end()) { // edited
-            discardLater(std::move(shown->second.object));
-            shown->second = std::move(tile);
-        } else {
-            m_lodReady[k] = std::move(tile);
-        }
+        // Edited: the shown tile stays until the new one is uploaded (step 4).
+        auto& slot = m_lod.count(k) ? m_lodReplace[k] : m_lodReady[k];
+        discardLater(std::move(slot.object)); // an older result still waiting
+        slot = std::move(tile);
     }
     std::erase_if(m_lodReady, [&](auto& kv) {
         if (wanted.count(kv.first)) return false;
@@ -769,15 +782,37 @@ void Terrain::updateLod(glm::vec3 focus) {
     });
 
     // 4. Swap tiles. A shown tile that's no longer wanted stays while any wanted tile over it is
-    //    still generating; a ready tile waits while it's under such a tile. So the ground never
-    //    has holes or doubled tiles while the detail changes.
+    //    still generating or not uploaded yet; a ready tile waits while it's under such a tile, or
+    //    until it's uploaded itself. So the ground never has holes or doubled tiles while the detail
+    //    changes. Regenerated shown tiles are swapped in place once uploaded. (Uploads wait at most
+    //    kMaxUploadWaitFrames.)
+    for (auto* tiles : {&m_lodReady, &m_lodReplace})
+        for (auto& [k, t] : *tiles) ++t.waitedFrames;
+    for (auto it = m_lodReplace.begin(); it != m_lodReplace.end();) {
+        auto shown = m_lod.find(it->first);
+        if (shown == m_lod.end()) { // the shown tile went away meanwhile
+            discardLater(std::move(it->second.object));
+            it = m_lodReplace.erase(it);
+        } else if (drawable(it->second)) {
+            discardLater(std::move(shown->second.object));
+            shown->second = std::move(it->second);
+            it = m_lodReplace.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    // Wanted tiles that can't show yet: usually a few dozen of the thousands wanted, so the overlap
+    // tests below stay cheap even while many old tiles are kept.
+    std::vector<uint64_t> notShowable;
+    for (uint64_t w : want)
+        if (!isShowable(w)) notShowable.push_back(w);
     std::vector<uint64_t> kept;
     for (auto it = m_lod.begin(); it != m_lod.end();) {
         const uint64_t k = it->first;
         if (wanted.count(k)) { ++it; continue; }
         bool waiting = false;
-        for (uint64_t w : want)
-            if (!isReady(w) && overlaps(k, w)) { waiting = true; break; }
+        for (uint64_t w : notShowable)
+            if (overlaps(k, w)) { waiting = true; break; }
         if (waiting) {
             kept.push_back(k);
             ++it;
@@ -787,7 +822,7 @@ void Terrain::updateLod(glm::vec3 focus) {
         }
     }
     for (auto it = m_lodReady.begin(); it != m_lodReady.end();) {
-        bool blocked = false;
+        bool blocked = !drawable(it->second);
         for (uint64_t k : kept)
             if (overlaps(k, it->first)) { blocked = true; break; }
         if (blocked) { ++it; continue; }
@@ -795,6 +830,7 @@ void Terrain::updateLod(glm::vec3 focus) {
         it = m_lodReady.erase(it);
     }
 
+    m_stats.lodKept = int(kept.size());
     const auto tSwapEnd = Clock::now();
     m_stats.lodSwapMs = std::chrono::duration<float, std::milli>(tSwapEnd - tSwap).count();
     // 5. Start the missing tiles, nearest first.

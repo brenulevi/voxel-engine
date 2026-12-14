@@ -117,6 +117,8 @@ public:
     // Bumped by every change to the voxels or the palette (not by moving the object).
     // Drop the GPU copy (GL thread only); the object can then be destroyed on any thread.
     void releaseGpu();
+    // Has a GPU copy (VoxelRenderer uploads new volumes within a time budget; until then they aren't drawn).
+    bool onGpu() const { return m_gpu != nullptr; }
     uint32_t contentVersion() const { return m_contentVersion; }
 
     // Per-chunk connected components, maintained by Scene for destruction.

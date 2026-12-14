@@ -153,6 +153,23 @@ void SandboxApp::onInit() {
         m_lastCarved = blast(at, radius, strength);
         if (m_terrain) m_terrain->addCrater(at, radius, strength);
     };
+    // Gun hits others made on airplanes here; bots' crashes blast like the player's.
+    m_multiplayer.applyHit = [this](voxel::VoxelObject& target, glm::vec3 localPoint, float radius, float strength, bool quiet) {
+        m_combat.applyHit(target, localPoint, radius, strength, quiet);
+    };
+    m_combat.onBotCrash = [this](glm::vec3 at, float radius, float strength) {
+        m_effects.blast(m_particles, m_terrain ? m_map.get() : nullptr, at, radius);
+        m_multiplayer.blast(at, radius, strength, true);
+    };
+    if (const char* v = std::getenv("BOTS")) m_combat.settings.bots = std::clamp(std::atoi(v), 0, 12);
+    if (const char* v = std::getenv("BOT_SKILL")) m_combat.settings.botSkill = std::clamp(float(std::atof(v)), 0.0f, 1.0f);
+    if (const char* v = std::getenv("BOT_PASSIVE")) m_combat.settings.botsPassive = std::atoi(v) != 0; // target drones
+    if (const char* v = std::getenv("BOT_DISTANCE")) m_combat.settings.spawnDistance = std::max(100.0f, float(std::atof(v)));
+    if (const char* v = std::getenv("PLANE_GUNNER")) m_autoGunner = (m_autoGunnerMode = std::atoi(v)) != 0;
+    m_combat.settings.autoTarget = m_autoGunner; // the test pilot has no middle mouse button
+    // The host checks every remote airplane's reported flight against what the trainer can do.
+    m_multiplayer.flightLimits = game::FlightLimits::forAirplane(game::buildTrainerAirplane().spec);
+    m_multiplayer.groundHeight = [this](float x, float z) { return groundHeight(x, z); };
     m_multiplayer.readEnv(); // NET_HOST=port / NET_JOIN=host:port
     buildScene(); // on the flat test ground until the map is ready
     // MAP_LOAD=path.terrain starts on a saved map instead of a new one; MAP_SIZE=meters sizes new ones.
@@ -255,6 +272,7 @@ void SandboxApp::onShutdown() {
 void SandboxApp::buildScene() {
     m_scene->clear();
     m_multiplayer.sceneCleared(); // the remote airplanes went with it
+    m_combat.sceneCleared();      // and the bots (they come back once the player is there)
     if (m_terrain) m_terrain->reset(); // its tiles were just removed with everything else
     if (m_terrain) // multiplayer: the world keeps every player's craters
         for (const auto& b : m_multiplayer.blasts()) m_terrain->addCrater(b.at, b.radius, b.strength);
@@ -315,20 +333,22 @@ void SandboxApp::spawnAirplane(glm::vec3 position, glm::quat rotation, float spe
     m_airplane = std::make_unique<game::Airplane>(model.spec);
     m_plane = &m_scene->add(std::move(model.object), voxel::BodyType::Dynamic, rotation * glm::vec3(0, 0, -speed));
     m_airplane->attach(*m_scene, *m_plane);
+    ++m_planeSerial;
     m_airplane->onCrash = [this](glm::vec3 at, float radius, float strength) {
         m_effects.blast(m_particles, m_terrain ? m_map.get() : nullptr, at, radius);
         m_multiplayer.blast(at, radius, strength, true); // the others get the crater too
+        m_combat.playerCrashed();
     };
     m_navLights = [&] { auto n = game::NavLights::fromObject(*m_plane); n.navigation = m_navLights.navigation; n.strobes = m_navLights.strobes; return n; }();
     m_airplane->controls.throttle = throttle;
     voxel::log::info("Airplane spawned at (", position.x, ", ", position.y, ", ", position.z, ")");
     m_chaseInit = false;
     m_orbitYaw = m_orbitPitch = 0.0f;
-    const glm::vec3 f = rotation * glm::vec3(0, 0, -1);
-    m_aimYaw = std::atan2(-f.x, -f.z);
-    m_aimPitch = std::asin(std::clamp(f.y, -1.0f, 1.0f));
+    m_aimFrame = glm::quat(1.0f, 0.0f, 0.0f, 0.0f); // (level)
+    setAimDirection(rotation * glm::vec3(0, 0, -1));
     m_aimCam.init = false;
     m_aimPilot.reset();
+    m_rawStick = {};
     if (!m_flyCamera && !m_profileCam) { // so the terrain streams in around it right away
         if (m_mouseAim) updateAimCamera(1.0f);
         else updateChaseCamera(1.0f);
@@ -387,12 +407,10 @@ void SandboxApp::updateAirplaneControls(float dt) {
     auto& in = input();
     const bool keys = !m_flyCamera && gameHasKeyboard();
     auto key = [&](int a, int b = -1) { return keys && (in.keyDown(a) || (b >= 0 && in.keyDown(b))) ? 1.0f : 0.0f; };
+    // Stick and rudder come from flyPilot every fixed step (the instructor, or the keys eased in).
     m_keyStick.pitch = key(GLFW_KEY_S, GLFW_KEY_DOWN) - key(GLFW_KEY_W, GLFW_KEY_UP);
     m_keyStick.roll = key(GLFW_KEY_D, GLFW_KEY_RIGHT) - key(GLFW_KEY_A, GLFW_KEY_LEFT);
     m_keyStick.yaw = key(GLFW_KEY_E) - key(GLFW_KEY_Q);
-    c.pitch = m_keyStick.pitch; // with mouse aim, the pilot fills the axes not held (fixed step)
-    c.roll = m_keyStick.roll;
-    c.yaw = m_keyStick.yaw;
     c.throttle = std::clamp(c.throttle + (key(GLFW_KEY_LEFT_SHIFT, GLFW_KEY_RIGHT_SHIFT) - key(GLFW_KEY_LEFT_CONTROL, GLFW_KEY_RIGHT_CONTROL)) * 0.6f * dt, 0.0f, 1.0f);
     c.brakes = key(GLFW_KEY_B, GLFW_KEY_SPACE) > 0.0f;
     if (keys && in.keyPressed(GLFW_KEY_F)) c.flaps = c.flaps < 0.25f ? 0.5f : c.flaps < 0.75f ? 1.0f : 0.0f;
@@ -404,113 +422,141 @@ void SandboxApp::updateAirplaneControls(float dt) {
         m_mouseAim = true;
         c.throttle = 1.0f;
         c.flaps = 0.0f;
+        const glm::vec3 d = aimDirection();
+        float yaw = std::atan2(-d.x, -d.z), pitch = 0.0f;
+        auto aimAt = [&] { setAimDirection({-std::sin(yaw) * std::cos(pitch), std::sin(pitch), -std::cos(yaw) * std::cos(pitch)}); };
         if (m_holdAltitude > -1e5f && m_plane) {
             // Hold the PLANE_SPAWN height, straight on.
             const float err = m_holdAltitude - m_plane->position.y;
-            m_aimPitch = std::clamp(err * 0.02f, -0.12f, 0.15f);
+            pitch = std::clamp(err * 0.02f, -0.12f, 0.15f);
+            aimAt();
             c.throttle = 0.75f;
             return;
         }
-        if (t.wheelsOnGround > 0 && t.airspeed < 30.0f) m_aimPitch = 0.0f;
-        else if (t.heightAboveGround < 150.0f) m_aimPitch = glm::radians(12.0f);
+        if (t.wheelsOnGround > 0 && t.airspeed < 30.0f) pitch = 0.0f;
+        else if (t.heightAboveGround < 150.0f) pitch = glm::radians(12.0f);
         else {
-            m_aimPitch = glm::radians(2.0f);
-            m_aimYaw -= 0.15f * dt;
+            pitch = glm::radians(2.0f);
+            yaw -= 0.15f * dt;
         }
+        aimAt();
     }
-    if (!m_mouseAim) m_aimPilot.reset();
 }
 
-// Mouse aim: the virtual pilot works stick and rudder towards the aim every fixed step; keys still
-// override the axis they hold.
-void SandboxApp::flyMouseAim(float dt) {
-    if (!m_mouseAim || !m_airplane || !m_plane || m_plane->physicsBody == voxel::kInvalidBody) return;
+// Stick and rudder every fixed step. Mouse aim: the instructor flies the nose to the aim, and the keys
+// fly the axis they hold (let go, the airplane goes back to the aim, which stays where the camera
+// looks, as in War Thunder; a roll by hand leaves the bank held until the aim moves away). Keyboard
+// flying: the assisted keys (MouseAimPilot::flyKeys), or the bare stick eased in and out.
+void SandboxApp::flyPilot(float dt) {
+    if (!m_airplane || !m_plane || m_plane->physicsBody == voxel::kInvalidBody) return;
+    auto& c = m_airplane->controls;
+    const MouseAimPilot::Manual keys{.pitch = m_keyStick.pitch, .roll = m_keyStick.roll, .yaw = m_keyStick.yaw};
+    if (!m_mouseAim && !m_keyAssist) {
+        auto ease = [&](float& x, float target) {
+            const float rate = std::abs(target) > std::abs(x) && target * x >= 0.0f ? m_aimPilot.gains.keyIn : m_aimPilot.gains.keyOut;
+            x += std::clamp(target - x, -rate * dt, rate * dt);
+        };
+        ease(m_rawStick.pitch, keys.pitch);
+        ease(m_rawStick.roll, keys.roll);
+        ease(m_rawStick.yaw, keys.yaw);
+        c.pitch = m_rawStick.pitch;
+        c.roll = m_rawStick.roll;
+        c.yaw = m_rawStick.yaw;
+        m_aimPilot.reset();
+        return;
+    }
+    m_rawStick = {};
     auto& ph = m_scene->physics();
     MouseAimPilot::State st;
     st.rotation = m_plane->rotation;
     st.angularVelocity = glm::inverse(m_plane->rotation) * ph.angularVelocity(m_plane->physicsBody);
     st.velocity = ph.linearVelocity(m_plane->physicsBody);
-    // Letting go of the stick keys leaves the airplane where the player flew it: after pulling or
-    // pushing by hand (or when the nose ended up far from the aim) the aim moves to the nose instead
-    // of the airplane swinging back to the old aim. A plain roll keeps the aim (the pilot held the
-    // nose on it), so rolling inverted from level flight stays level.
-    const bool manualPitch = std::abs(m_keyStick.pitch) > 0.01f, manualRoll = std::abs(m_keyStick.roll) > 0.01f;
-    const glm::vec3 nose = m_plane->rotation * glm::vec3(0, 0, -1);
-    const bool released = (m_manualPitch || m_manualRoll) && !manualPitch && !manualRoll;
-    if (released && (m_manualPitchUsed || glm::dot(nose, aimDirection()) < std::cos(0.12f))) {
-        m_aimYaw = std::atan2(-nose.x, -nose.z);
-        m_aimPitch = std::clamp(std::asin(std::clamp(nose.y, -1.0f, 1.0f)), glm::radians(-85.0f), glm::radians(85.0f));
+    const game::AirplaneControls a = m_mouseAim ? m_aimPilot.fly(st, aimDirection(), dt, keys) : m_aimPilot.flyKeys(st, dt, keys);
+    c.pitch = a.pitch;
+    c.roll = a.roll;
+    c.yaw = a.yaw;
+}
+
+game::Combat::World SandboxApp::combatWorld() {
+    return {*m_scene, m_particles, m_effects, m_terrain ? m_map.get() : nullptr, &m_multiplayer};
+}
+
+// Test gunner (PLANE_GUNNER=1): mouse aim on the gunsight's pipper (or straight at the target while
+// there is no solution yet), fire when the nose is on it and the target in range.
+void SandboxApp::flyAutoGunner() {
+    if (!m_autoGunner || !m_plane || !m_airplane) return;
+    if (m_autoGunnerMode == 2) { // PLANE_GUNNER=2: hold the trigger down (tracers, effects)
+        m_combat.settings.infiniteAmmo = true;
+        m_combat.playerTrigger = true;
+        return;
     }
-    m_manualPitchUsed = (m_manualPitchUsed && (manualPitch || manualRoll)) || manualPitch;
-    m_manualPitch = manualPitch;
-    m_manualRoll = manualRoll;
-    const game::AirplaneControls a = m_aimPilot.fly(st, aimDirection(), dt, {.pitch = manualPitch, .roll = manualRoll});
-    auto& c = m_airplane->controls;
-    auto pick = [](float key, float pilot) { return std::abs(key) > 0.01f ? key : pilot; };
-    c.pitch = pick(m_keyStick.pitch, a.pitch);
-    c.roll = pick(m_keyStick.roll, a.roll);
-    c.yaw = pick(m_keyStick.yaw, a.yaw);
+    m_mouseAim = true;
+    m_autopilot = false;
+    const game::CombatHud h = m_combat.hud(1.0f);
+    bool fire = false;
+    if (h.target && !h.target->downed && m_airplane->telemetry().wheelsOnGround == 0) {
+        const glm::vec3 nose = m_plane->rotation * glm::vec3(0, 0, -1);
+        // (The instructor follows a moving aim by itself: the solution is the aim.)
+        const glm::vec3 d = h.target->lead ? *h.target->lead : glm::normalize(h.target->position - m_plane->position);
+        const float minPitch = m_airplane->telemetry().heightAboveGround < 150.0f ? 0.1f : -1.2f;
+        const float yaw = std::atan2(-d.x, -d.z), pitch = std::clamp(std::asin(std::clamp(d.y, -1.0f, 1.0f)), minPitch, 1.3f);
+        setAimDirection({-std::sin(yaw) * std::cos(pitch), std::sin(pitch), -std::cos(yaw) * std::cos(pitch)});
+        const float tol = std::max(std::atan(3.0f / std::max(h.target->range, 1.0f)), glm::radians(0.4f)); // ~3 m at its range
+        fire = h.target->lead && h.target->range < h.effectiveRange && glm::dot(nose, *h.target->lead) > std::cos(tol);
+        m_airplane->controls.throttle = 1.0f;
+    }
+    m_combat.playerTrigger = fire;
 }
 
-glm::vec3 SandboxApp::aimDirection() const {
-    return {-std::sin(m_aimYaw) * std::cos(m_aimPitch), std::sin(m_aimPitch), -std::cos(m_aimYaw) * std::cos(m_aimPitch)};
+glm::vec3 SandboxApp::aimDirection() const { return glm::normalize(m_aimFrame * glm::vec3(0, 0, -1)); }
+
+void SandboxApp::setAimDirection(glm::vec3 dir) {
+    dir = glm::normalize(dir);
+    glm::vec3 up = m_aimFrame * glm::vec3(0, 1, 0);
+    if (std::abs(glm::dot(up, dir)) > 0.98f) up = std::abs(dir.y) < 0.98f ? glm::vec3(0, 1, 0) : m_aimFrame * glm::vec3(0, 0, 1);
+    m_aimFrame = glm::quatLookAt(dir, up);
 }
 
-// Moves the aim point with the mouse in screen space (right on screen is right, even banked or
-// inverted) and keeps it inside the view, so the circle never leaves the screen.
+// The mouse turns the aim, and with it the camera, in the view's own frame (right on the mouse is
+// right on screen, even through a loop). No limit: drag on and the airplane keeps on turning.
 void SandboxApp::moveAim(glm::vec2 mouseDelta) {
-    glm::vec3 d = aimDirection();
-    const glm::vec3 fwd = m_camera.forward(), up = m_camera.up(), right = m_camera.right();
-    d = glm::angleAxis(-mouseDelta.x * 0.0022f, up) * d;
-    d = glm::angleAxis(-mouseDelta.y * 0.0022f, right) * d;
-    // Keep it within a cone around the view direction (a bit inside the vertical half FOV).
-    const float maxAngle = 0.85f * 0.5f * m_camera.fovY;
-    const float cosA = glm::dot(glm::normalize(d), fwd);
-    if (cosA < std::cos(maxAngle)) {
-        const glm::vec3 side = glm::normalize(d - fwd * cosA);
-        d = fwd * std::cos(maxAngle) + side * std::sin(maxAngle);
-    }
-    d = glm::normalize(d);
-    m_aimYaw = std::atan2(-d.x, -d.z);
-    m_aimPitch = std::clamp(std::asin(std::clamp(d.y, -1.0f, 1.0f)), glm::radians(-85.0f), glm::radians(85.0f));
+    m_aimFrame = glm::normalize(m_aimFrame * glm::angleAxis(-mouseDelta.x * m_mouseSensitivity, glm::vec3(0, 1, 0)) *
+                                glm::angleAxis(-mouseDelta.y * m_mouseSensitivity, glm::vec3(1, 0, 0)));
 }
 
-// Mouse-aim camera: behind the airplane, looking where its nose points (the aim moves freely on
-// screen and the airplane turns towards it). Hold C to orbit around the airplane. The camera
-// carries its up vector with the airplane through loops and levels the horizon again when the
-// nose is not steep. It is not rigidly attached: the view eases after the nose, the camera trails
-// the airplane on a spring, rolls a little with its bank, widens with speed and shakes with the load.
+// The view's horizon comes level again, strongly when the aim is near level and not at all when it
+// points straight up or down (over the top of a loop it rolls upright once the aim comes down).
+void SandboxApp::levelAim(float dt) {
+    const glm::vec3 dir = aimDirection();
+    const float flat = 1.0f - std::abs(dir.y);
+    if (flat < 0.01f || dt <= 0.0f) return;
+    const glm::quat level = glm::quatLookAt(dir, glm::vec3(0, 1, 0));
+    m_aimFrame = glm::normalize(glm::slerp(m_aimFrame, level, 1.0f - std::exp(-dt * 6.0f * flat * flat)));
+}
+
+// Mouse-aim camera, as in War Thunder: it looks where the aim is (the mouse turns it), from behind
+// and a little above the airplane, so the aim circle sits at the screen center and the airplane, its
+// nose cross chasing the circle, is what moves on screen. Hold C to look around without moving the
+// aim. It is not rigidly attached: the view eases after the aim, the camera trails the airplane on a
+// spring, rolls a little with its bank, widens with speed and shakes with the load.
 void SandboxApp::updateAimCamera(float alpha) {
     if (!m_plane) return;
     AimCam& c = m_aimCam;
     const float dt = std::clamp(float(m_frameDt), 0.0f, 0.1f);
     const glm::vec3 p = glm::mix(m_plane->prevPosition, m_plane->position, alpha);
-    const glm::quat q = glm::normalize(glm::slerp(m_plane->prevRotation, m_plane->rotation, alpha));
-    const glm::vec3 nose = glm::normalize(q * glm::vec3(0, 0, -1));
     const auto* t = m_airplane ? &m_airplane->telemetry() : nullptr;
     const glm::vec3 vel = t ? t->velocity : glm::vec3(0.0f);
     if (!c.init || dt <= 0.0f) {
         c = AimCam{.lagRate = c.lagRate, .spring = c.spring, .bankFollow = c.bankFollow, .speedFov = c.speedFov, .shakeScale = c.shakeScale, .baseFov = c.baseFov};
         c.init = true;
-        c.rot = std::abs(nose.y) < 0.99f ? glm::quatLookAt(nose, glm::vec3(0, 1, 0)) : q;
+        c.rot = m_aimFrame;
         c.anchor = p;
         c.anchorVel = vel;
         c.fov = c.baseFov;
     }
-    // Target: look along the nose, keeping the camera's current up (no flip through vertical),
-    // then level the horizon, strongly when the nose is near level and not at all when vertical.
-    {
-        glm::vec3 up = c.rot * glm::vec3(0, 1, 0);
-        if (std::abs(glm::dot(up, nose)) > 0.98f) up = c.rot * glm::vec3(0, 0, 1);
-        glm::quat target = glm::quatLookAt(nose, up);
-        const float flat = 1.0f - std::abs(nose.y);
-        if (flat > 0.01f) {
-            const glm::quat level = glm::quatLookAt(nose, glm::vec3(0, 1, 0));
-            target = glm::normalize(glm::slerp(target, level, 1.0f - std::exp(-dt * 4.0f * flat * flat)));
-        }
-        const float k = 1.0f - std::exp(-dt * c.lagRate);
-        c.rot = glm::normalize(glm::slerp(c.rot, target, k));
-    }
+    // The view looks along the aim (the mouse), following it with a little lag; the airplane is
+    // what moves on screen, its nose cross chasing the aim circle at the center.
+    c.rot = glm::normalize(glm::slerp(c.rot, m_aimFrame, 1.0f - std::exp(-dt * c.lagRate)));
     // Anchor: a critically damped spring that matches the airplane's velocity, so it lags only
     // under acceleration (pulling G, throttle, crashes), never at a steady speed.
     {
@@ -621,6 +667,8 @@ void SandboxApp::airplaneHud() {
         if (m_mouseAim) in.aim = aimDirection();
         in.time = glfwGetTime();
         in.autopilot = m_autopilot;
+        const game::CombatHud combat = m_combat.hud(m_renderAlpha);
+        in.combat = &combat;
         m_hud.draw(ImGui::GetBackgroundDrawList(), in);
         return;
     }
@@ -740,20 +788,43 @@ void SandboxApp::scatterLights(int count) {
 }
 
 void SandboxApp::setNight(bool night) {
-    if (night == m_night) return;
-    if (night) {
-        m_dayColors = m_renderSettings;
-        m_renderSettings.sunColor = {0.04f, 0.05f, 0.08f}; // moonlight
-        m_renderSettings.skyColor = {0.004f, 0.007f, 0.02f};
-        m_renderSettings.horizonColor = {0.012f, 0.016f, 0.03f};
-        m_renderSettings.groundBounceColor = {0.003f, 0.003f, 0.004f};
-    } else {
-        m_renderSettings.sunColor = m_dayColors.sunColor;
-        m_renderSettings.skyColor = m_dayColors.skyColor;
-        m_renderSettings.horizonColor = m_dayColors.horizonColor;
-        m_renderSettings.groundBounceColor = m_dayColors.groundBounceColor;
-    }
-    m_night = night;
+    m_multiplayer.setHour(night ? game::kNightHour : game::kDayHour); // (a client: the host decides)
+    applyTimeOfDay();
+}
+
+void SandboxApp::applyTimeOfDay() {
+    m_sky = game::skyAt(m_multiplayer.hour());
+    if (!m_sunFromClock) return;
+    m_renderSettings.sunDirection = m_sky.lightDirection;
+    m_renderSettings.sunColor = m_sky.lightColor;
+    m_renderSettings.skyColor = m_sky.skyColor;
+    m_renderSettings.horizonColor = m_sky.horizonColor;
+    m_renderSettings.groundBounceColor = m_sky.groundBounceColor;
+}
+
+void SandboxApp::timeOfDayUi() {
+    const double hour = m_multiplayer.hour();
+    const int minutes = int(hour * 60.0) % (24 * 60);
+    ImGui::Text("Time of day %02d:%02d, %s%s", minutes / 60, minutes % 60,
+                m_sky.night() ? "night" : m_sky.sunElevation < 0.1f ? "twilight" : "day", m_sky.moon ? " (moonlight)" : "");
+    const bool canSet = m_multiplayer.dayClockAuthority();
+    if (!canSet) ImGui::TextDisabled("Set by the host");
+    ImGui::BeginDisabled(!canSet);
+    float h = float(hour);
+    if (ImGui::SliderFloat("Hour", &h, 0.0f, 24.0f, "%.2f")) m_multiplayer.setHour(h);
+    bool night = m_sky.night();
+    if (ImGui::Checkbox("Night (N)", &night)) setNight(night);
+    ImGui::SameLine();
+    const game::DayClock& clock = m_multiplayer.dayClock();
+    bool stopped = clock.hoursPerSecond <= 0.0f;
+    static float dayMinutes = 24.0f; // remembered while stopped
+    if (!stopped) dayMinutes = clock.dayMinutes();
+    if (ImGui::Checkbox("Stop the clock", &stopped))
+        m_multiplayer.setDaySpeed(stopped ? 0.0f : game::DayClock::speedForDay(dayMinutes));
+    if (ImGui::SliderFloat("Day length (min)", &dayMinutes, 1.0f, 240.0f, "%.0f", ImGuiSliderFlags_Logarithmic) && !stopped)
+        m_multiplayer.setDaySpeed(game::DayClock::speedForDay(dayMinutes));
+    ImGui::EndDisabled();
+    ImGui::Checkbox("Sun from the time of day", &m_sunFromClock); // off: the sun and sky sliders below (here only)
 }
 
 // Terrain brush: while a brush is selected, holding the left mouse button edits the map under the cursor.
@@ -920,11 +991,15 @@ void SandboxApp::onFixedUpdate(double dt) {
     const auto t0 = std::chrono::steady_clock::now();
     if (m_plane && !m_scene->contains(m_plane)) m_plane = nullptr; // fell out of the world or was removed
     if (m_plane && m_airplane) {
-        flyMouseAim(static_cast<float>(dt));
+        flyPilot(static_cast<float>(dt));
         m_airplane->fixedUpdate(*m_scene, *m_plane, static_cast<float>(dt), [this](float x, float z) { return groundHeight(x, z); });
     }
+    const game::Combat::World world = combatWorld();
+    m_combat.beforePhysics(world, m_plane, m_airplane.get(), static_cast<float>(dt)); // the bots fly
     m_multiplayer.fixedUpdate(*m_scene, static_cast<float>(dt)); // remote airplanes
     m_scene->fixedUpdate(static_cast<float>(dt));
+    m_combat.afterPhysics(world, static_cast<float>(dt)); // guns fire, rounds fly and hit
+    if (m_plane && !m_scene->contains(m_plane)) m_plane = nullptr; // shot to pieces
     m_physicsThisFrameMs += std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ++m_physicsStepsThisFrame;
 }
@@ -1053,7 +1128,12 @@ void SandboxApp::readProfileEnv() {
     // compositor stalls while the free cursor moves).
     if (const char* v = env("VOXEL_SOFT_CURSOR")) ImGui::GetIO().MouseDrawCursor = std::atoi(v) != 0;
     if (const char* v = env("PLANE_FLY_CAM")) m_flyCamera = std::atoi(v) != 0;
+    // Time of day: DAY_HOUR=0..24 to start at, DAY_MINUTES=real minutes a day lasts (0: stopped).
+    // Profiling runs stop the clock (the same light in every run), at 10:00 unless set.
+    if (any) m_multiplayer.setDaySpeed(0.0f);
+    if (const char* v = env("DAY_MINUTES")) m_multiplayer.setDaySpeed(game::DayClock::speedForDay(float(std::atof(v))));
     if (const char* v = env("PROFILE_NIGHT")) setNight(std::atoi(v) != 0);
+    if (const char* v = env("DAY_HOUR")) m_multiplayer.setHour(std::atof(v));
     if (any) {
         m_renderSettings.gpuTimers = true;
         voxel::log::info("Profiling: shadows ", m_renderSettings.shadows, ", ssao ", m_renderSettings.ssao,
@@ -1199,7 +1279,7 @@ void SandboxApp::profileFrame(double dt) {
                       " | gpu total=%.2f shadow=%.2f [%.2f %.2f %.2f %.2f] ptShadow=%.2f clusters=%.2f main=%.2f skyGround=%.2f"
                       " glass=%.2f ssao=%.2f composite=%.2f coarse=%.2fms%s"
                       " | drawn main=%d (far %d, inside %d) cascades=[%d %d %d %d] (far [%d %d %d %d]) lights=%d shadowed=%d ptFaces/frame=%.2f ptDraws/frame=%.1f sunCacheRedraws/frame=%.2f"
-                      " | terrain near=%d (+%d) far=%d (+%d) farH avg=%.0f max=%d maxSteps=%d vox3D=%.0fMB (far %.0fMB) occ=%.2fMB"
+                      " | terrain near=%d (+%d) far=%d (+%d) staged=%d kept=%d farH avg=%.0f max=%d maxSteps=%d vox3D=%.0fMB (far %.0fMB) occ=%.2fMB"
                       " | occBuild near %.3fms/tile (%d) far %.3fms/tile (%d) obj %.3fms (%d) edits %.3fms/chunk (%d chunks)"
                       " | %dx%d vsync=%d skip=%d tcull=%d tearly=%d farCulled=%d cdepth=%d (1/%d, %.2fMB) moving=%d%s particles=%d",
                       now - m_profileStart, fps, a[0], a[1], a[2], m_physicsSteps, a[3], a[4], a[5], a[6], a[7], a[8], a[9],
@@ -1208,7 +1288,7 @@ void SandboxApp::profileFrame(double dt) {
                       s.shadowCascadeDrawn[2], s.shadowCascadeDrawn[3], s.shadowCascadeFarDrawn[0],
                       s.shadowCascadeFarDrawn[1], s.shadowCascadeFarDrawn[2], s.shadowCascadeFarDrawn[3], s.lights,
                       s.shadowedLights, a[19], a[20], a[21], ts.loadedTiles,
-                      ts.generatingTiles, ts.lodTiles, ts.lodGenerating, farCount ? sumH / farCount : 0.0, maxH, maxSteps,
+                      ts.generatingTiles, ts.lodTiles, ts.lodGenerating, ts.lodStaged, ts.lodKept, farCount ? sumH / farCount : 0.0, maxH, maxSteps,
                       double(s.voxelTextureBytes) / 1048576.0, double(s.farVoxelTextureBytes) / 1048576.0,
                       double(s.occupancyBytes) / 1048576.0, occ[1].fullBuilds ? occ[1].fullMs / occ[1].fullBuilds : 0.0,
                       occ[1].fullBuilds, occ[2].fullBuilds ? occ[2].fullMs / occ[2].fullBuilds : 0.0, occ[2].fullBuilds,
@@ -1309,10 +1389,13 @@ void SandboxApp::onUpdate(double dt) {
         looking = !uiHasMouse && (!m_freeCursor || in.mouseDown(GLFW_MOUSE_BUTTON_RIGHT));
         const glm::vec2 md = looking ? in.mouseDelta() : glm::vec2(0.0f);
         const bool keysFree = gameHasKeyboard();
-        if (keysFree && in.keyPressed(GLFW_KEY_M)) m_mouseAim = !m_mouseAim;
+        if (keysFree && in.keyPressed(GLFW_KEY_M)) {
+            m_mouseAim = !m_mouseAim;
+            if (m_mouseAim) setAimDirection(m_plane->rotation * glm::vec3(0, 0, -1)); // (from where it flies now)
+        }
         m_freeLook = keysFree && in.keyDown(GLFW_KEY_C);
         if (m_mouseAim && !m_freeLook) {
-            // The mouse moves the aim on screen; the camera stays behind the nose (free look springs back quickly).
+            // The mouse turns the aim and the camera with it (free look springs back quickly).
             if (glm::dot(md, md) > 0.0f) moveAim(md);
             const float k = std::exp(-float(dt) * 8.0f);
             m_orbitYaw *= k;
@@ -1329,11 +1412,21 @@ void SandboxApp::onUpdate(double dt) {
         }
         if (looking && in.scrollDelta() != 0.0f) m_chaseDistance = std::clamp(m_chaseDistance * std::pow(0.9f, in.scrollDelta()), 6.0f, 80.0f);
         if (!m_mouseAim && keysFree && in.keyPressed(GLFW_KEY_C)) m_orbitYaw = m_orbitPitch = 0.0f;
+        if (m_mouseAim) levelAim(float(dt));
     } else {
         looking = !uiHasMouse && m_cameraController.update(m_camera, in, static_cast<float>(dt));
     }
     window().setCursorCaptured(looking);
     updateAirplaneControls(static_cast<float>(dt));
+    // Guns: LMB fires (not while a panel or the terrain brush has the mouse), MMB or T locks the airplane
+    // nearest the aim (the view center while looking around with C; again: the next one), K adds a bot.
+    m_combat.playerTrigger = flying && !uiHasMouse && m_brushMode == 0 && in.mouseDown(GLFW_MOUSE_BUTTON_LEFT);
+    if (flying && ((!uiHasMouse && in.mousePressed(GLFW_MOUSE_BUTTON_MIDDLE)) || (gameHasKeyboard() && in.keyPressed(GLFW_KEY_T)))) {
+        if (m_mouseAim && !m_freeLook) m_combat.targetAt(m_plane->position, aimDirection());
+        else m_combat.targetAt(m_camera.position, m_camera.forward());
+    }
+    if (gameHasKeyboard() && in.keyPressed(GLFW_KEY_K)) m_combat.settings.bots = std::min(m_combat.settings.bots + 1, 12);
+    flyAutoGunner();
     applyProfileCamera();
 
     if (m_terrain && m_brushMode != 0) updateBrush(static_cast<float>(dt));
@@ -1346,6 +1439,8 @@ void SandboxApp::onUpdate(double dt) {
             m_hoverMaterial = voxel::materialInfo(hit->object->materialAt(hit->hit.voxel)).name;
     }
 
+    // F11 works even while a UI field has the keyboard: it types nothing there.
+    if (in.keyPressed(GLFW_KEY_F11)) window().toggleFullscreen();
     if (gameHasKeyboard()) {
         if (in.keyPressed(GLFW_KEY_ESCAPE)) quit();
         if (in.keyPressed(GLFW_KEY_F1)) m_showDebug = !m_showDebug;
@@ -1358,7 +1453,7 @@ void SandboxApp::onUpdate(double dt) {
             else buildScene();
         }
         if (in.keyPressed(GLFW_KEY_P)) m_paused = !m_paused;
-        if (in.keyPressed(GLFW_KEY_N)) setNight(!m_night);
+        if (in.keyPressed(GLFW_KEY_N)) setNight(!m_sky.night());
         if (in.keyPressed(GLFW_KEY_L) && !uiHasMouse) placeLightAtCursor();
     }
 
@@ -1376,7 +1471,18 @@ void SandboxApp::onUpdate(double dt) {
         setFlyCamera(false);
     }
     applyProfileCamera(); // again: the map may have just arrived
-    m_multiplayer.update(*m_scene, m_plane, glfwGetTime());
+    {
+        // The host checks hits against our guns (as the Combat panel has them now).
+        const game::GunSpec& g = m_combat.settings.gun;
+        auto& rules = m_multiplayer.hitRules;
+        rules.round = g.round;
+        rules.roundsPerSecond = 2.0f * g.roundsPerMinute / 60.0f * 1.3f; // two guns, some slack
+        rules.maxHoles = g.maxHoles;
+        rules.maxRadius = g.damageRadius + 0.01f;
+        rules.maxStrength = g.damageStrength + 0.01f;
+        const auto local = m_combat.localPlanes(m_plane, m_planeSerial); // the player and the bots
+        m_multiplayer.update(*m_scene, local, glfwGetTime());
+    }
     const auto t0 = std::chrono::steady_clock::now();
     if (m_terrain) {
         m_terrain->setView(m_camera.fovY, window().framebufferSize().y);
@@ -1392,6 +1498,7 @@ void SandboxApp::onUpdate(double dt) {
         m_renderSettings.waves.time += float(dt);
         m_effects.update(float(dt), m_particles, *m_scene, m_terrain ? m_map.get() : nullptr, m_renderSettings.waves,
                          m_camera.position, m_plane);
+        m_combat.update(combatWorld(), float(dt)); // smoke from damaged airplanes
         m_particles.update(float(dt));
     }
 
@@ -1413,15 +1520,18 @@ void SandboxApp::onRender(double alpha) {
             updateChaseCamera(a);
         }
     }
+    applyTimeOfDay(); // the sun (or moon) and the sky at this hour
     m_cloudRenderer->prepare(m_renderSettings, m_cloudSettings); // cloud shadows, before the scene is lit
     // This frame's lamps: sprites for every distance, point lights for what they light up close.
     const float renderAlpha = m_paused ? 1.0f : static_cast<float>(alpha);
+    m_renderAlpha = renderAlpha;
     const double lightTime = glfwGetTime();
     m_frameSprites.clear();
     m_frameLights.assign(m_lights.begin(), m_lights.end());
     if (m_runwayLightsOn && m_runway && m_terrain) m_runwayLights.emit(lightTime, m_frameSprites, &m_frameLights);
     if (m_plane) m_navLights.emit(*m_plane, renderAlpha, lightTime, m_frameSprites, m_frameLights);
     m_multiplayer.emitLights(renderAlpha, lightTime, m_frameSprites, m_frameLights);
+    m_combat.emitLights(renderAlpha, lightTime, m_frameSprites, m_frameLights); // tracers, muzzle flashes, bots' lights
 
     m_cloudRenderer->setGpuTimer(m_renderSettings.gpuTimers);
     m_voxelRenderer->render(m_scene->objects(), m_frameLights, m_camera, window().aspectRatio(), m_renderSettings,
@@ -1497,6 +1607,15 @@ void SandboxApp::onImGui() {
         auto* dl = ImGui::GetBackgroundDrawList();
         ImVec2 c = ImGui::GetMainViewport()->GetCenter();
         dl->AddCircle(c, 3.0f, IM_COL32(255, 255, 255, 200), 12, 1.5f);
+    } else if (m_plane && !m_flyCamera) {
+        // Where MMB targets: the view center (a faint mark; brighter while looking around with C).
+        auto* dl = ImGui::GetBackgroundDrawList();
+        const ImVec2 c = ImGui::GetMainViewport()->GetCenter();
+        const ImU32 col = m_freeLook ? IM_COL32(255, 255, 255, 200) : IM_COL32(255, 255, 255, 90);
+        for (int i = 0; i < 4; ++i) { // four short ticks around the center
+            const float a = 0.785398f + 1.570796f * float(i), s = std::sin(a), co = std::cos(a);
+            dl->AddLine(ImVec2(c.x + co * 5.0f, c.y + s * 5.0f), ImVec2(c.x + co * 10.0f, c.y + s * 10.0f), col, 1.5f);
+        }
     }
 
     // Brush outline on the ground.
@@ -1547,14 +1666,21 @@ void SandboxApp::onImGui() {
     bool fly = m_flyCamera;
     if (ImGui::Checkbox("Free fly camera (V, debug)", &fly)) setFlyCamera(fly);
     ImGui::SameLine();
-    ImGui::Checkbox("Mouse aim (M)", &m_mouseAim);
+    if (ImGui::Checkbox("Mouse aim (M)", &m_mouseAim) && m_mouseAim && m_plane) setAimDirection(m_plane->rotation * glm::vec3(0, 0, -1));
     if (m_mouseAim) {
-        ImGui::SliderFloat("Camera lag", &m_aimCam.lagRate, 4.0f, 40.0f, "%.0f /s");
+        float sens = m_mouseSensitivity * 1000.0f;
+        if (ImGui::SliderFloat("Mouse sensitivity", &sens, 0.5f, 6.0f, "%.1f mrad/px")) m_mouseSensitivity = sens / 1000.0f;
+        ImGui::SliderFloat("View follows aim", &m_aimCam.lagRate, 4.0f, 60.0f, "%.0f /s");
+        ImGui::SliderFloat("Instructor max G", &m_aimPilot.gains.maxG, 2.0f, 8.0f, "%.1f");
         ImGui::SliderFloat("Camera spring", &m_aimCam.spring, 2.0f, 15.0f, "%.1f");
         ImGui::SliderFloat("Camera bank", &m_aimCam.bankFollow, 0.0f, 0.4f, "%.2f");
         ImGui::SliderFloat("Speed FOV", &m_aimCam.speedFov, 0.0f, 20.0f, "%.0f deg");
         ImGui::SliderFloat("Camera shake", &m_aimCam.shakeScale, 0.0f, 2.0f, "%.1f");
     }
+    ImGui::Checkbox("Keyboard assist", &m_keyAssist);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Keyboard flying: the instructor holds the bank and the climb when you let go and never\n"
+                          "stalls or over-Gs. Off: the keys move the bare stick (eased in and out).");
     ImGui::SameLine();
     ImGui::Checkbox("Keyboard camera banks", &m_chaseFollowBank);
     ImGui::SliderFloat("Chase distance", &m_chaseDistance, 6.0f, 80.0f, "%.0f m");
@@ -1565,16 +1691,23 @@ void SandboxApp::onImGui() {
         ImGui::Checkbox("Test autopilot", &m_autopilot);
     }
 
+    ImGui::SeparatorText("Combat");
+    m_combat.ui();
+
     ImGui::SeparatorText("Camera");
     ImGui::Text("Pos: %.1f %.1f %.1f", m_camera.position.x, m_camera.position.y, m_camera.position.z);
     ImGui::SliderFloat("Speed", &m_cameraController.speed, 0.5f, 100.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
     float fovDeg = glm::degrees(m_camera.fovY);
     if (ImGui::SliderFloat("FOV", &fovDeg, 30.0f, 110.0f)) m_camera.fovY = glm::radians(m_aimCam.baseFov = fovDeg);
 
+    ImGui::SeparatorText("Time of day");
+    timeOfDayUi();
+
     ImGui::SeparatorText("Rendering");
     if (ImGui::SliderFloat3("Sun dir", &m_renderSettings.sunDirection.x, -1.0f, 1.0f)) {
         if (glm::length(m_renderSettings.sunDirection) < 1e-3f) m_renderSettings.sunDirection = {0, 1, 0};
         m_renderSettings.sunDirection = glm::normalize(m_renderSettings.sunDirection);
+        m_sunFromClock = false; // the slider's sun now
     }
     ImGui::Checkbox("Shadows", &m_renderSettings.shadows);
     ImGui::SameLine();
@@ -1605,8 +1738,9 @@ void SandboxApp::onImGui() {
     ImGui::SliderFloat("Exposure", &m_renderSettings.exposure, 0.1f, 3.0f);
     ImGui::SliderFloat("Fog", &m_renderSettings.fogDensity, 0.0f, 0.01f, "%.5f", ImGuiSliderFlags_Logarithmic);
     ImGui::SliderFloat("Fog height falloff", &m_renderSettings.fogHeightFalloff, 0.0f, 0.05f, "%.4f", ImGuiSliderFlags_Logarithmic);
-    ImGui::ColorEdit3("Sun color", &m_renderSettings.sunColor.x, ImGuiColorEditFlags_HDR | ImGuiColorEditFlags_Float);
-    ImGui::ColorEdit3("Sky color", &m_renderSettings.skyColor.x, ImGuiColorEditFlags_Float);
+    if (ImGui::ColorEdit3("Sun color", &m_renderSettings.sunColor.x, ImGuiColorEditFlags_HDR | ImGuiColorEditFlags_Float))
+        m_sunFromClock = false;
+    if (ImGui::ColorEdit3("Sky color", &m_renderSettings.skyColor.x, ImGuiColorEditFlags_Float)) m_sunFromClock = false;
 
     cloudsUi();
     lightsUi();
@@ -1614,8 +1748,6 @@ void SandboxApp::onImGui() {
     m_multiplayer.ui(*m_scene);
 
     ImGui::SeparatorText("Point lights");
-    bool night = m_night;
-    if (ImGui::Checkbox("Night (N)", &night)) setNight(night);
     ImGui::Text("Lights this frame: %d (%d with shadows)   Placed: %d", stats.lights, stats.shadowedLights,
                 static_cast<int>(m_lights.size()));
     ImGui::Checkbox("Point lights", &m_renderSettings.pointLights);
@@ -1715,10 +1847,11 @@ void SandboxApp::onImGui() {
     }
 
     ImGui::SeparatorText("Controls");
-    ImGui::TextUnformatted("Airplane: Mouse: aim (the plane flies to the circle)  |  C (hold): look around\n"
-                           "Shift/Ctrl throttle  |  W/S, A/D, Q/E override pitch, roll, rudder\n"
+    ImGui::TextUnformatted("Airplane: Mouse: turn the view, the plane flies where you look (the circle)  |  C (hold): look around\n"
+                           "Shift/Ctrl throttle  |  W/S, A/D, Q/E fly pitch, roll, rudder (let go: back to the aim)\n"
                            "A/D roll: the bank stays (inverted too) until you move the aim away  |  S+A/D: barrel roll\n"
-                           "B or Space: brakes  |  F: flaps  |  M: keyboard flying / mouse aim\n"
+                           "B or Space: brakes  |  F: flaps  |  M: keyboard flying (let go: it holds bank and climb) / mouse aim\n"
+                           "LMB: fire guns (put the aim on the lead pipper)  |  MMB or T: lock the airplane nearest the aim (again: next)  |  K: add a bot\n"
                            "G: spawn in the air  |  H: back to the runway  |  V: free fly camera (debug)\n"
                            "Fly camera: Mouse: look  |  WASD: move  |  Q/E: down/up\n"
                            "Tab: free the cursor for the panels (then hold RMB to look)\n"

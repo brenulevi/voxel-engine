@@ -334,6 +334,11 @@ AirplaneModel buildTrainerAirplane() {
     spec.dragPoint = local(float(L::cx), 13.0f, com.z + 6.0f); // a little behind the CoM: weathervanes
     spec.bodyDragArea = {2.8f, 3.0f, 0.36f};
     spec.cruiseSpeed = cruise;
+    // Two guns in the wings, just outside the propeller disc, muzzles at the leading edge.
+    for (int side : {-1, 1}) {
+        const float span = 16.0f;
+        spec.gunMounts.push_back(local(float(L::cx) + float(side) * span, float(L::wingY) + 1.0f + span * L::dihedral, float(wingZ) - 1.0f));
+    }
 
     // Wheels: static load shared by lever arms, springs sized for 10 cm of sag, 60% of critical damping.
     const float xMain = (float(gearZ) - com.z) * vs, xNose = (com.z - float(L::noseGearZ)) * vs;
@@ -363,6 +368,7 @@ void Airplane::attach(Scene& scene, VoxelObject& object) {
     auto& ph = scene.physics();
     if (object.physicsBody == kInvalidBody) return;
     ph.setMass(object.physicsBody, m_spec.mass);
+    m_appliedMass = m_spec.mass;
     ph.setDamping(object.physicsBody, 0.0f, 0.05f); // the aerodynamics provide the drag
     ph.setAllowSleeping(object.physicsBody, false);
     ph.setFriction(object.physicsBody, 0.5f);
@@ -381,11 +387,17 @@ void Airplane::attach(Scene& scene, VoxelObject& object) {
 }
 
 void Airplane::updateDamage(Scene& scene, VoxelObject& object) {
-    if (object.contentVersion() == m_massVersion || object.physicsBody == kInvalidBody) return;
+    if (object.physicsBody == kInvalidBody) return;
+    // The body's shape is rebuilt from the voxels when they change, which recomputes its mass from
+    // voxel densities (tons for this model). That can happen a step after the voxels changed (a gun
+    // hit carves them; the scene rebuilds the shape in its next step), so also look at the mass.
+    const bool massReset = std::abs(scene.physics().mass(object.physicsBody) - m_appliedMass) > 0.01f * m_appliedMass;
+    if (object.contentVersion() == m_massVersion && !massReset) return;
     m_massVersion = object.contentVersion();
-    // The shape change recomputed the mass from voxel densities: scale it back to the airplane's.
+    // Scale the mass back to the airplane's (less what it lost).
     const float left = m_fullSolidCount ? float(object.solidCount()) / float(m_fullSolidCount) : 1.0f;
-    scene.physics().setMass(object.physicsBody, m_spec.mass * std::max(left, 0.05f));
+    m_appliedMass = m_spec.mass * std::max(left, 0.05f);
+    scene.physics().setMass(object.physicsBody, m_appliedMass);
     scene.physics().setDamping(object.physicsBody, 0.0f, 0.05f);
     scene.physics().setAllowSleeping(object.physicsBody, false);
     scene.physics().setContinuousCollision(object.physicsBody, false);

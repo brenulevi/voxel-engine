@@ -33,6 +33,12 @@ public:
     void setCursorCaptured(bool captured);
     bool cursorCaptured() const { return m_cursorCaptured; }
 
+    // Fullscreen on the monitor the window is mostly on, at that monitor's current video mode.
+    // Leaving fullscreen restores the window's previous position and size.
+    void setFullscreen(bool fullscreen);
+    void toggleFullscreen() { setFullscreen(!m_fullscreen); }
+    bool fullscreen() const { return m_fullscreen; }
+
     void setTitle(const std::string& title);
 
     glm::ivec2 framebufferSize() const;
@@ -48,6 +54,9 @@ private:
     Input m_input;
     bool m_vsync = true;
     bool m_cursorCaptured = false;
+    bool m_fullscreen = false;
+    glm::ivec2 m_windowedPos{0, 0};
+    glm::ivec2 m_windowedSize{0, 0};
 };
 
 } // namespace voxel

@@ -1,5 +1,6 @@
 #include "voxel/core/Window.h"
 #include "voxel/core/Log.h"
+#include <algorithm>
 #include <cstdlib>
 #include <string>
 #include <glad/gl.h>
@@ -94,6 +95,47 @@ void Window::setCursorCaptured(bool captured) {
     if (captured == m_cursorCaptured) return;
     m_cursorCaptured = captured;
     glfwSetInputMode(m_window, GLFW_CURSOR, captured ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+}
+
+// The monitor holding the largest part of the window, so fullscreen goes where the window already is.
+static GLFWmonitor* monitorUnder(GLFWwindow* window) {
+    int wx, wy, ww, wh;
+    glfwGetWindowPos(window, &wx, &wy);
+    glfwGetWindowSize(window, &ww, &wh);
+    int count = 0;
+    GLFWmonitor** monitors = glfwGetMonitors(&count);
+    GLFWmonitor* best = glfwGetPrimaryMonitor();
+    long bestArea = 0;
+    for (int i = 0; i < count; ++i) {
+        const GLFWvidmode* mode = glfwGetVideoMode(monitors[i]);
+        if (!mode) continue;
+        int mx, my;
+        glfwGetMonitorPos(monitors[i], &mx, &my);
+        const int ox = std::max(0, std::min(wx + ww, mx + mode->width) - std::max(wx, mx));
+        const int oy = std::max(0, std::min(wy + wh, my + mode->height) - std::max(wy, my));
+        const long area = long(ox) * long(oy);
+        if (area > bestArea) { bestArea = area; best = monitors[i]; }
+    }
+    return best;
+}
+
+void Window::setFullscreen(bool fullscreen) {
+    if (fullscreen == m_fullscreen) return;
+    if (fullscreen) {
+        GLFWmonitor* monitor = monitorUnder(m_window);
+        const GLFWvidmode* mode = monitor ? glfwGetVideoMode(monitor) : nullptr;
+        if (!mode) return;
+        glfwGetWindowPos(m_window, &m_windowedPos.x, &m_windowedPos.y);
+        glfwGetWindowSize(m_window, &m_windowedSize.x, &m_windowedSize.y);
+        // The monitor's own mode, so the switch doesn't change the display mode.
+        glfwSetWindowMonitor(m_window, monitor, 0, 0, mode->width, mode->height, mode->refreshRate);
+    } else {
+        glfwSetWindowMonitor(m_window, nullptr, m_windowedPos.x, m_windowedPos.y, m_windowedSize.x,
+                             m_windowedSize.y, GLFW_DONT_CARE);
+    }
+    m_fullscreen = fullscreen;
+    // Some drivers drop the swap interval when the window changes monitor.
+    setVSync(m_vsync);
 }
 
 void Window::setTitle(const std::string& title) { glfwSetWindowTitle(m_window, title.c_str()); }

@@ -75,7 +75,7 @@ Free fly camera:
 - R rebuilds the scene
 - Terrain editing: pick a brush in the panel's "Terrain map" section, then hold left mouse on the ground
 - N toggles night, L places a point light where you point (color, intensity and range in the panel)
-- F1 toggles the debug panel, F5 hot-reloads shaders, Esc quits
+- F1 toggles the debug panel, F5 hot-reloads shaders, F11 toggles fullscreen, Esc quits
 
 ## Airplanes
 

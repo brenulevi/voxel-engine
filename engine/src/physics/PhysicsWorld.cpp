@@ -246,14 +246,15 @@ PhysicsWorld::PhysicsWorld() : m(std::make_unique<Impl>()) {
 }
 
 PhysicsWorld::~PhysicsWorld() {
-    // Remove whatever is still in the world before tearing Jolt down.
+    // Remove whatever is still in the world before tearing Jolt down. GetBodies lists every body
+    // that exists, also the ground slab when setGroundPlane(false) took it out of the world: that one
+    // is only destroyed (removing it again, or destroying it twice, crashed on exit).
     JPH::BodyIDVector ids;
     m->system.GetBodies(ids);
     for (auto id : ids) {
-        m->bodies().RemoveBody(id);
+        if (m->bodies().IsAdded(id)) m->bodies().RemoveBody(id);
         m->bodies().DestroyBody(id);
     }
-    if (!m->groundEnabled) m->bodies().DestroyBody(m->ground);
     m.reset();
     joltRelease();
 }

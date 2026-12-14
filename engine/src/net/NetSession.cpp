@@ -419,11 +419,13 @@ void NetSession::despawnEntity(EntityId id) {
     for (Conn& c : m->conns) queue(c, makeMessage(kDespawn, w), true);
 }
 
-void NetSession::setEntityState(EntityId id, const NetTransform& t, std::span<const uint8_t> extra) {
+void NetSession::setEntityState(EntityId id, const NetTransform& t, std::span<const uint8_t> extra, double at) {
     auto it = m->entities.find(id);
     if (it == m->entities.end() || it->second.owner != m_localPeer) return;
     Entity& e = it->second;
-    e.latest.t = time();
+    const double now = time();
+    // (A given time is kept within a moment of now, and never before the last state's.)
+    e.latest.t = at < 0.0 ? now : std::max(std::clamp(at, now - 0.25, now), e.latest.t + 1e-6);
     e.latest.tr = t;
     e.latest.extra.assign(extra.begin(), extra.end());
     ++e.stateSeq;
@@ -835,6 +837,7 @@ void NetSession::update(double now) {
             if (s.t > e.latest.t) { // newest: what the host relays
                 e.latest = s;
                 ++e.stateSeq;
+                if (onEntityState) onEntityState(id, e.owner, s.t, s.tr);
             }
             // Adaptive delay: enough that the next state has usually arrived by the time it's
             // needed (its age on arrival plus a send interval), rising at once, easing back down.

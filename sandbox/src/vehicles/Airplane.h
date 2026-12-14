@@ -72,6 +72,7 @@ struct AirplaneSpec {
     std::vector<AeroSurface> surfaces;
     std::vector<AirplaneWheel> wheels;
     float cruiseSpeed = 50.0f;       // m/s, for spawning in the air
+    std::vector<glm::vec3> gunMounts; // fixed forward guns: muzzles in body space (see combat/Guns.h)
 };
 
 // Pilot inputs, -1..1 (throttle and flaps 0..1).
@@ -158,6 +159,7 @@ private:
     void updateDamage(Scene& scene, VoxelObject& object);
     AirplaneControls m_inputs;
     uint32_t m_massVersion = 0;      // object content version the mass and health were set for
+    float m_appliedMass = 0.0f;      // the body's mass as last set (a shape rebuild resets it)
     size_t m_fullSolidCount = 0;
     std::vector<int> m_surfaceFull;  // voxels each surface had when attached
     std::vector<float> m_surfaceHealth;

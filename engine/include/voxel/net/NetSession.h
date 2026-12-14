@@ -123,10 +123,15 @@ public:
     // Entities owned by this peer.
     EntityId spawnEntity(uint16_t kind, std::span<const uint8_t> spawnData = {});
     void despawnEntity(EntityId id);
-    void setEntityState(EntityId id, const NetTransform& t, std::span<const uint8_t> extra = {});
+    // at: the shared time (time()) the state is from, when not now (e.g. the end of the last physics
+    // step, so motion and time agree exactly); kept within 0.25 s before now.
+    void setEntityState(EntityId id, const NetTransform& t, std::span<const uint8_t> extra = {}, double at = -1.0);
     // Remote entities, as they come and go (also the ones already there when you join).
     std::function<void(EntityId, PeerId owner, uint16_t kind, ByteReader& spawnData)> onEntitySpawned;
     std::function<void(EntityId)> onEntityDespawned;
+    // Every new state of a remote entity as it arrives (newer than the last; stamped with the
+    // owner's time): e.g. for the host to check that what an owner reports is possible.
+    std::function<void(EntityId, PeerId owner, double t, const NetTransform&)> onEntityState;
     // A remote entity's state now, shown entityDelay() in the past so it is smooth. extra: the bytes
     // of the state used. False until its first state arrives. Local entities: their latest state.
     bool sampleEntity(EntityId id, NetTransform& out, std::vector<uint8_t>* extra = nullptr) const;

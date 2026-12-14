@@ -1,6 +1,7 @@
 #pragma once
 #include "FighterHud.h"
 #include "MouseAimPilot.h"
+#include "combat/Combat.h"
 #include "net/Multiplayer.h"
 #include "voxel/core/Application.h"
 #include "voxel/render/Camera.h"
@@ -11,6 +12,7 @@
 #include "voxel/render/VoxelRenderer.h"
 #include "vehicles/Airplane.h"
 #include "vehicles/NavLights.h"
+#include "world/DayCycle.h"
 #include "world/Effects.h"
 #include "world/RunwayLights.h"
 #include "world/SunFlare.h"
@@ -50,7 +52,7 @@ private:
     void throwCrate();
     int multiplayerSlot() const; // 0 offline / host, else the player number: where to spawn
     void placeLightAtCursor();
-    void setNight(bool night);
+    void setNight(bool night); // jumps the day clock to night or day (host or offline only)
     void scatterLights(int count);
     void createTerrain();
     void newMap();                        // starts generating m_mapSize on a worker thread
@@ -94,23 +96,41 @@ private:
     std::optional<glm::vec4> m_planeSpawn;
     float m_planeSpawnSpeed = 60.0f;
     float m_holdAltitude = -1e6f; // PLANE_SPAWN height the test pilot holds (-1e6: none)
-    // Mouse aim (default): the mouse moves an aim point on screen (stored as world yaw/pitch), the
-    // camera stays behind the airplane's nose, and the airplane's instructor flies towards the aim.
-    // Hold C to orbit around the airplane without moving the aim. M switches to direct keyboard
-    // flying with the chase camera.
+    uint32_t m_planeSerial = 0;   // counts the player's airplanes (a respawn is a new one for the multiplayer)
+
+    // Guns, bots and targets (combat/Combat.h). LMB fires, MMB or T locks the airplane nearest the
+    // view center (the aim; again: the next one), K adds a bot.
+    // BOTS=n starts with n bots, BOT_SKILL=0..1, BOT_PASSIVE=1 (target drones), BOT_DISTANCE=m (spawn
+    // distance from the player); PLANE_GUNNER=1: the test pilot flies the gunsight
+    // onto the target and fires (unattended runs, screenshots).
+    game::Combat m_combat;
+    game::Combat::World combatWorld();
+    bool m_autoGunner = false;
+    int m_autoGunnerMode = 0; // PLANE_GUNNER=2: just hold the trigger down
+    void flyAutoGunner();
+    float m_renderAlpha = 1.0f; // of the last onRender, for the HUD
+    // Mouse aim (default), as in War Thunder: the mouse turns the camera, the aim is where it looks
+    // (the circle at the screen center), and the airplane's instructor flies the nose there. The aim
+    // has no limit: drag on and the airplane keeps turning, loops, comes round behind. Hold C to
+    // look around without moving the aim. M switches to keyboard flying with the chase camera.
     bool m_mouseAim = true;
-    float m_aimYaw = 0.0f, m_aimPitch = 0.0f;
+    glm::quat m_aimFrame{1.0f, 0.0f, 0.0f, 0.0f}; // the aim's frame: -Z where to fly, +Y the view's up
+    float m_mouseSensitivity = 0.0022f;           // rad per pixel
     bool m_freeLook = false;
-    // Mouse-aim camera state: it chases the aim with a little lag, trails the airplane on a spring
+    // Keyboard flying: assisted (the instructor holds bank and climb, never stalls or over-Gs; see
+    // MouseAimPilot::flyKeys) or the bare stick, eased in and out.
+    bool m_keyAssist = true;
+    game::AirplaneControls m_rawStick;
+    // Mouse-aim camera state: it follows the aim with a little lag, trails the airplane on a spring
     // (it drifts on screen when it pulls or speeds up), banks a little with it, widens the view with
     // speed and shakes with G, stall buffet, ground roll and speed.
     struct AimCam {
         bool init = false;
         float roll = 0.0f, fov = 70.0f;
-        glm::quat rot{1.0f, 0.0f, 0.0f, 0.0f}; // behind-the-nose view, before free look, bank roll and shake
+        glm::quat rot{1.0f, 0.0f, 0.0f, 0.0f}; // the view along the aim, before free look, bank roll and shake
         glm::vec3 anchor{0.0f}, anchorVel{0.0f};
         float shakeTime = 0.0f, shake = 0.0f;
-        float lagRate = 14.0f;    // how fast the view follows the nose (1/s)
+        float lagRate = 20.0f;    // how fast the view follows the aim (1/s)
         float spring = 5.0f;      // how stiffly the camera follows the airplane (rad/s)
         float bankFollow = 0.12f; // fraction of the airplane's bank the camera rolls with
         float speedFov = 10.0f;   // degrees wider at high speed
@@ -118,12 +138,12 @@ private:
         float baseFov = 70.0f;    // degrees (the FOV slider)
     } m_aimCam;
     glm::vec3 aimDirection() const;
+    void setAimDirection(glm::vec3 dir); // keeps the view's up where it can, else world up
     void moveAim(glm::vec2 mouseDelta);
-    void flyMouseAim(float dt);
+    void levelAim(float dt);             // the horizon comes level again when the aim is not steep
+    void flyPilot(float dt);             // stick and rudder for this fixed step (mouse aim or keys)
     MouseAimPilot m_aimPilot;
-    game::AirplaneControls m_keyStick; // stick and rudder from the keys this frame
-    bool m_manualPitch = false, m_manualRoll = false; // stick keys held last fixed step
-    bool m_manualPitchUsed = false;                   // pitch key held since the stick keys were last all released
+    game::AirplaneControls m_keyStick; // stick and rudder keys held this frame (-1, 0, 1; pitch + = pull)
     void updateAimCamera(float alpha);
     void drawAimMarkers();
 
@@ -153,8 +173,12 @@ private:
     void lightsUi();
     std::vector<voxel::PointLight> m_lights; // placed with L, cleared on rebuild
     voxel::PointLight m_newLight;            // template for the next placed light
-    bool m_night = false;
-    voxel::VoxelRenderSettings m_dayColors; // colors restored when leaving night mode
+    // Time of day (world/DayCycle.h): the multiplayer's day clock (the host's when online) lights the
+    // world each frame. Unticking "Sun from the time of day" leaves the sun and sky to the sliders.
+    game::SkyLight m_sky;
+    bool m_sunFromClock = true;
+    void applyTimeOfDay();
+    void timeOfDayUi();
     std::unique_ptr<voxel::Scene> m_scene;
     // Terrain map (authored data, saved to .terrain files) and its streaming into the scene.
     std::shared_ptr<voxel::TerrainMap> m_map;

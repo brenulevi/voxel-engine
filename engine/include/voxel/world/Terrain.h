@@ -151,10 +151,19 @@ public:
         glm::ivec2 coord;                  // in units of this level's tile size
         int level = 0;
         std::unique_ptr<VoxelObject> object;
+        int waitedFrames = 0;              // generated but not shown yet: updates spent waiting
     };
+    // A generated far tile waits at most this many updates for its upload before it's shown anyway
+    // (a burst bigger than the renderer's upload budget then shows a hole for a few frames instead
+    // of holding the old tiles, and the detail, back until the uploads catch up).
+    static constexpr int kMaxUploadWaitFrames = 3;
     // Far tiles to draw. They never overlap each other. The renderer uploads them (so the
     // pointers aren't const); don't keep them past the next update().
     const std::vector<VoxelObject*>& lodObjects() const { return m_lodObjects; }
+    // Far tiles generated but not shown yet: the renderer uploads them (without drawing them), and a
+    // tile replaces the ones under it only once it's on the GPU, so a swap never leaves a hole for
+    // the frames its upload waits on the renderer's upload budget. Same lifetime as lodObjects().
+    const std::vector<VoxelObject*>& lodStaged() const { return m_lodStaged; }
     // Far voxel size and far tile size at a level: farTileColumns voxels of voxelSize * 2^level.
     float lodVoxelSize(int level) const { return m_settings.voxelSize * float(1 << level); }
     float lodTileSize(int level) const { return float(m_settings.farTileColumns) * lodVoxelSize(level); }
@@ -165,6 +174,8 @@ public:
         int editedTiles = 0;
         int lodTiles = 0;
         int lodGenerating = 0;
+        int lodStaged = 0; // far tiles generated, waiting for their upload before they're shown
+        int lodKept = 0;   // shown far tiles no longer wanted, kept until their replacements show
         float lastAddMs = 0.0f; // main-thread cost of the last tile added (scene + physics)
         // This frame (main thread): tiles added and removed, and what adding them cost; update() and the
         // far tile part of it.
@@ -250,6 +261,7 @@ private:
     std::unordered_map<uint64_t, Clock::time_point> m_stale;     // voxel tiles waiting after a map edit
     std::unordered_map<uint64_t, LodTile> m_lod;                  // shown
     std::unordered_map<uint64_t, LodTile> m_lodReady;             // generated, waiting to be shown
+    std::unordered_map<uint64_t, LodTile> m_lodReplace;           // regenerated shown tiles, waiting for upload
     std::vector<TerrainMap::Rect> m_lodEdits;                     // map edits not yet applied to far tiles
     std::unordered_map<uint64_t, std::future<VoxelObject>> m_lodPending;
     std::unordered_set<uint64_t> m_lodDirty;                      // far tiles to regenerate
@@ -260,6 +272,7 @@ private:
     // Free a tile that left the scene or the far set: GL textures now, memory and physics shape on a worker.
     void discardLater(std::unique_ptr<VoxelObject> object, std::shared_ptr<void> physicsShape = {});
     std::vector<VoxelObject*> m_lodObjects;
+    std::vector<VoxelObject*> m_lodStaged;
     Stats m_stats;
     glm::vec2 m_focus{0.0f};
     float m_altitude = 0.0f;
